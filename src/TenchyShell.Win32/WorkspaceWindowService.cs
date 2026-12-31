@@ -11,11 +11,17 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
     private readonly uint currentProcessId = (uint)Environment.ProcessId;
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
     private readonly ILogger? logger;
+    private readonly Func<TenchyShell.Core.Windows.WorkspaceWindowSnapshot, bool, VisibilityResult>? managedVisibility;
+    private readonly Func<TenchyShell.Core.Windows.WorkspaceWindowSnapshot, bool>? visibilityOwned;
 
-    public WorkspaceWindowService(LiveBenchmarkRecorder? benchmarkRecorder = null, ILogger? logger = null)
+    public WorkspaceWindowService(LiveBenchmarkRecorder? benchmarkRecorder = null, ILogger? logger = null,
+        Func<TenchyShell.Core.Windows.WorkspaceWindowSnapshot, bool, VisibilityResult>? managedVisibility = null,
+        Func<TenchyShell.Core.Windows.WorkspaceWindowSnapshot, bool>? visibilityOwned = null)
     {
         this.benchmarkRecorder = benchmarkRecorder?.IsEnabled == true ? benchmarkRecorder : null;
         this.logger = logger;
+        this.managedVisibility = managedVisibility;
+        this.visibilityOwned = visibilityOwned;
     }
 
     public WorkspaceWindowCapture CaptureSnapshot(string operation = "workspace")
@@ -43,8 +49,9 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
                             IsVisible: snapshot.IsVisible,
                             IsMinimized: NativeMethods.IsIconic(windowHandle),
                             Title: snapshot.Title,
-                            IsOperable: true),
-                        snapshot.ProcessId));
+                            IsOperable: true,
+                            ProcessId: snapshot.ProcessId,
+                            ThreadId: snapshot.ThreadId)));
                 }
                 else
                 {
@@ -71,14 +78,20 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
         return capture;
     }
 
-    public bool RevalidateWindow(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot)
+    public bool RevalidateWindow(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot) =>
+        RevalidateWindowIdentity(snapshot);
+
+    public bool IsVisibilityOwned(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot) =>
+        visibilityOwned?.Invoke(snapshot) ?? true;
+
+    public bool RevalidateWindowIdentity(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot)
     {
         if (snapshot.Handle == IntPtr.Zero || !NativeMethods.IsWindow(snapshot.Handle)) return false;
-        var processId = 0u;
-        if (snapshot.ProcessId != 0 && NativeMethods.GetWindowThreadProcessId(snapshot.Handle, out processId) == 0) return false;
-        if (snapshot.ProcessId != 0 && processId != snapshot.ProcessId) return false;
-        if (!string.IsNullOrWhiteSpace(snapshot.Title) && NativeMethods.GetWindowTitleOrEmpty(snapshot.Handle) != snapshot.Title) return false;
-        return true;
+        var threadId = NativeMethods.GetWindowThreadProcessId(snapshot.Handle, out var processId);
+        return threadId != 0 && processId != 0 &&
+            processId != currentProcessId &&
+            (snapshot.ProcessId == 0 || processId == snapshot.ProcessId) &&
+            (snapshot.Metadata.ThreadId == 0 || threadId == snapshot.Metadata.ThreadId);
     }
 
     public IReadOnlyList<IntPtr> GetVisibleTopLevelWindows()
@@ -108,14 +121,36 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
             IsMinimized: NativeMethods.IsIconic(windowHandle),
             Title: snapshot.Title,
             IsOperable: decision.Include,
-            ProcessId: snapshot.ProcessId);
+            ProcessId: snapshot.ProcessId,
+            ThreadId: snapshot.ThreadId);
     }
 
     public IntPtr GetForegroundWindow() => NativeMethods.GetForegroundWindow();
 
     public void SetVisible(IntPtr windowHandle, bool visible)
     {
-        NativeMethods.ShowWindow(windowHandle, visible ? NativeMethods.SW_SHOW : NativeMethods.SW_HIDE);
+        var snapshot = new TenchyShell.Core.Windows.WorkspaceWindowSnapshot(windowHandle, GetWindowMetadata(windowHandle));
+        TrySetVisible(snapshot, visible);
+    }
+
+    public bool TrySetVisible(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot, bool visible)
+    {
+        var result = SetVisibility(snapshot, visible);
+        if (!result.Success)
+            logger?.Error($"Visibilidad rechazada. Acción={(visible ? "mostrar" : "ocultar")}, origen={result.Origin}, etapa={result.Stage}, Win32={result.Win32Error?.ToString() ?? "sin_codigo"}.");
+        return result.Success;
+    }
+
+    private VisibilityResult SetVisibility(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot, bool visible)
+    {
+        if (!RevalidateWindowIdentity(snapshot)) return new(VisibilityStage.InvalidIdentity);
+        if (NativeMethods.IsHungAppWindow(snapshot.Handle)) return new(VisibilityStage.HungWindow);
+        if (managedVisibility is not null) return managedVisibility(snapshot, visible);
+        // ShowWindow devuelve la visibilidad anterior, no el éxito de la operación.
+        NativeMethods.ShowWindow(snapshot.Handle, visible ? NativeMethods.SW_SHOWNA : NativeMethods.SW_HIDE);
+        if (!RevalidateWindowIdentity(snapshot)) return new(VisibilityStage.IdentityLost);
+        return new(NativeMethods.IsWindowVisible(snapshot.Handle) == visible
+            ? VisibilityStage.Completed : VisibilityStage.ObservationMismatch);
     }
 
     public WorkspaceFocusResult RestoreAndFocus(IntPtr windowHandle)
@@ -126,21 +161,30 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
             return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
         }
 
-        NativeMethods.ShowWindow(windowHandle, NativeMethods.SW_RESTORE);
-        return Focus(windowHandle);
+        return RestoreAndFocus(new TenchyShell.Core.Windows.WorkspaceWindowSnapshot(windowHandle, metadata));
     }
 
     public WorkspaceFocusResult RestoreAndFocus(TenchyShell.Core.Windows.WorkspaceWindowSnapshot snapshot)
     {
         if (!RevalidateWindow(snapshot)) return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
+        if (NativeMethods.IsHungAppWindow(snapshot.Handle))
+            return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
         NativeMethods.ShowWindow(snapshot.Handle, NativeMethods.SW_RESTORE);
+        if (!RevalidateWindowIdentity(snapshot) || NativeMethods.IsIconic(snapshot.Handle))
+            return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
         return Focus(snapshot.Handle);
     }
 
     public WorkspaceFocusResult Focus(IntPtr windowHandle)
     {
         if (windowHandle == IntPtr.Zero || !NativeMethods.IsWindow(windowHandle)) return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
-        if (NativeMethods.IsIconic(windowHandle)) NativeMethods.ShowWindow(windowHandle, NativeMethods.SW_RESTORE);
+        if (NativeMethods.IsHungAppWindow(windowHandle)) return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
+        if (NativeMethods.IsIconic(windowHandle))
+        {
+            NativeMethods.ShowWindow(windowHandle, NativeMethods.SW_RESTORE);
+            if (!NativeMethods.IsWindow(windowHandle) || NativeMethods.IsIconic(windowHandle))
+                return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
+        }
         var initialForegroundResult = NativeMethods.SetForegroundWindow(windowHandle);
         if (NativeMethods.GetForegroundWindow() == windowHandle)
         {
@@ -149,6 +193,9 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
         }
 
         var foreground = NativeMethods.GetForegroundWindow();
+        if (NativeMethods.IsHungAppWindow(windowHandle) ||
+            (foreground != IntPtr.Zero && NativeMethods.IsHungAppWindow(foreground)))
+            return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
         var currentThread = NativeMethods.GetCurrentThreadId();
         var targetThread = NativeMethods.GetWindowThreadProcessId(windowHandle, out _);
         var foregroundThread = foreground == IntPtr.Zero
@@ -159,39 +206,41 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
         // hilo activo no concede foco a la ventana destino; hay que unir también
         // (o, en el caso habitual, directamente) el hilo de la ventana elegida.
         var needsTargetAttachment = targetThread != 0 && targetThread != currentThread;
-        var attachedToTarget = needsTargetAttachment && NativeMethods.AttachThreadInput(currentThread, targetThread, true);
+        var attachedToTarget = false;
+        var attachedToForeground = false;
         var targetAttachmentError = 0;
-        if (needsTargetAttachment && !attachedToTarget)
-        {
-            targetAttachmentError = Marshal.GetLastWin32Error();
-            benchmarkRecorder?.Record("window_focus_attach_failed", new
-            {
-                targetHandle = windowHandle.ToInt64(),
-                attachment = "target",
-                currentThread,
-                targetThread,
-                errorCode = targetAttachmentError
-            });
-        }
-
         var needsForegroundAttachment = foregroundThread != 0 && foregroundThread != currentThread && foregroundThread != targetThread;
-        var attachedToForeground = needsForegroundAttachment && NativeMethods.AttachThreadInput(currentThread, foregroundThread, true);
-        if (needsForegroundAttachment && !attachedToForeground)
-        {
-            benchmarkRecorder?.Record("window_focus_attach_failed", new
-            {
-                targetHandle = windowHandle.ToInt64(),
-                attachment = "foreground",
-                currentThread,
-                foregroundThread,
-                errorCode = Marshal.GetLastWin32Error()
-            });
-        }
-
         var retryForegroundResult = false;
         var focused = false;
         try
         {
+            attachedToTarget = needsTargetAttachment && NativeMethods.AttachThreadInput(currentThread, targetThread, true);
+            if (needsTargetAttachment && !attachedToTarget)
+            {
+                targetAttachmentError = Marshal.GetLastWin32Error();
+                benchmarkRecorder?.Record("window_focus_attach_failed", new
+                {
+                    targetHandle = windowHandle.ToInt64(),
+                    attachment = "target",
+                    currentThread,
+                    targetThread,
+                    errorCode = targetAttachmentError
+                });
+            }
+
+            attachedToForeground = needsForegroundAttachment && NativeMethods.AttachThreadInput(currentThread, foregroundThread, true);
+            if (needsForegroundAttachment && !attachedToForeground)
+            {
+                benchmarkRecorder?.Record("window_focus_attach_failed", new
+                {
+                    targetHandle = windowHandle.ToInt64(),
+                    attachment = "foreground",
+                    currentThread,
+                    foregroundThread,
+                    errorCode = Marshal.GetLastWin32Error()
+                });
+            }
+
             retryForegroundResult = NativeMethods.SetForegroundWindow(windowHandle);
             if (NativeMethods.GetForegroundWindow() == windowHandle)
             {
@@ -212,9 +261,9 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
         }
         finally
         {
-            RecordFocusResult(windowHandle, "retry", retryForegroundResult, attachedToTarget, attachedToForeground, focused);
             if (attachedToForeground) NativeMethods.AttachThreadInput(currentThread, foregroundThread, false);
             if (attachedToTarget) NativeMethods.AttachThreadInput(currentThread, targetThread, false);
+            RecordFocusResult(windowHandle, "retry", retryForegroundResult, attachedToTarget, attachedToForeground, focused);
         }
     }
 
@@ -239,7 +288,7 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
 
     private WorkspaceWindowSnapshot CreateSnapshot(IntPtr windowHandle)
     {
-        NativeMethods.GetWindowThreadProcessId(windowHandle, out var processId);
+        var threadId = NativeMethods.GetWindowThreadProcessId(windowHandle, out var processId);
         var extendedStyle = NativeMethods.GetWindowLongPtr(windowHandle, NativeMethods.GWL_EXSTYLE).ToInt64();
         var rootOwner = NativeMethods.GetAncestor(windowHandle, NativeMethods.GA_ROOTOWNER);
         if (rootOwner == IntPtr.Zero) rootOwner = windowHandle;
@@ -254,7 +303,8 @@ public sealed class WorkspaceWindowService : IWorkspaceWindowService
             rootOwner,
             GetAltTabRepresentative(rootOwner),
             extendedStyle,
-            NativeMethods.IsWindowCloaked(windowHandle));
+            NativeMethods.IsWindowCloaked(windowHandle),
+            threadId);
     }
 
     private void RecordCaptureTelemetry(WorkspaceWindowCapture capture)
@@ -316,6 +366,7 @@ internal readonly record struct WorkspaceWindowSnapshot(
     IntPtr RootOwner,
     IntPtr AltTabRepresentative,
     long ExtendedStyle,
-    bool IsCloaked);
+    bool IsCloaked,
+    uint ThreadId = 0);
 
 internal readonly record struct WorkspaceWindowDecision(bool Include, string Reason);

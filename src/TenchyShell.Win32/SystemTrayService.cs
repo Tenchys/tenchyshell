@@ -6,7 +6,6 @@ using TenchyShell.Core.Diagnostics;
 using TenchyShell.Core.InputLanguages;
 using TenchyShell.Core.Logging;
 using TenchyShell.Core.Network;
-using TenchyShell.Core.Notifications;
 using TenchyShell.Core.SystemTray;
 using TenchyShell.Core.Wallpaper;
 using TenchyShell.Core.Windows;
@@ -43,7 +42,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
     private readonly SystemTrayMetrics? trayMetrics;
     private readonly SystemTrayAutoDismissState autoDismissState = new();
-    private readonly NotificationCenter? notificationCenter;
     private readonly IMinimizedWindowService? minimizedWindowService;
     private readonly List<RuntimeItem> runtimeItems = new();
     private List<SystemTrayRowLayout> lastRowLayouts = new();
@@ -58,7 +56,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
     private bool wallpaperMenuOpen;
     private bool inputLanguageMenuOpen;
     private bool networkMenuOpen;
-    private bool notificationMenuOpen;
     private bool minimizedWindowsMenuOpen;
     private MinimizedWindowMenuState minimizedWindowState = new(Array.Empty<MinimizedWindowEntry>(), 0);
     private bool isDisposed;
@@ -74,7 +71,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         MessageLoopHost messageLoop,
         DesktopAreaPolicy? desktopAreaPolicy = null,
         LiveBenchmarkRecorder? benchmarkRecorder = null,
-        NotificationCenter? notificationCenter = null,
         IMinimizedWindowService? minimizedWindowService = null)
     {
         this.shellConfiguration = shellConfiguration;
@@ -89,9 +85,7 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         this.desktopAreaPolicy = desktopAreaPolicy ?? new DesktopAreaPolicy();
         this.benchmarkRecorder = benchmarkRecorder;
         trayMetrics = benchmarkRecorder?.IsEnabled == true ? new SystemTrayMetrics() : null;
-        this.notificationCenter = notificationCenter;
         this.minimizedWindowService = minimizedWindowService;
-        if (notificationCenter is not null) notificationCenter.Changed += OnNotificationCenterChanged;
         windowProcedure = WindowProcedure;
         moduleHandle = NativeMethods.GetModuleHandle(null);
     }
@@ -232,7 +226,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
     public void Dispose()
     {
         if (isDisposed) return;
-        if (notificationCenter is not null) notificationCenter.Changed -= OnNotificationCenterChanged;
         StopRefreshers();
         Hide();
         PublishTrayMetricsSafely();
@@ -312,7 +305,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         wallpaperMenuOpen = false;
         networkMenuOpen = false;
         inputLanguageMenuOpen = false;
-        notificationMenuOpen = false;
         minimizedWindowsMenuOpen = false;
 
         var configuredItems = configuration.Items.Count > 0
@@ -345,13 +337,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                     "open",
                     false,
                     null)));
-        }
-
-        if (notificationCenter is not null && !runtimeItems.Any(item => item.Snapshot.Id.Equals("notifications", StringComparison.OrdinalIgnoreCase)))
-        {
-            runtimeItems.Add(new RuntimeItem(
-                new SystemTrayItemConfiguration { Id = "notifications", Title = "Notificaciones", Tooltip = "Avisos de la sesión" },
-                CreateNotificationSnapshot()));
         }
 
         if (shellConfiguration.Wallpaper.Enabled && !runtimeItems.Any(item => item.Snapshot.Id.Equals("wallpaper", StringComparison.OrdinalIgnoreCase)))
@@ -517,8 +502,14 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
     {
         foreach (var runtimeItem in runtimeItems.Where(item => !string.IsNullOrWhiteSpace(item.Configuration.Command)))
         {
+            CancellationToken token;
+            lock (runtimeItem.RefreshSync)
+            {
+                runtimeItem.RefreshCancellation = new CancellationTokenSource();
+                token = runtimeItem.RefreshCancellation.Token;
+            }
             runtimeItem.Timer = new Timer(
-                _ => _ = RefreshItemAsync(runtimeItem),
+                _ => _ = RefreshItemAsync(runtimeItem, token),
                 null,
                 TimeSpan.Zero,
                 TimeSpan.FromMilliseconds(runtimeItem.Configuration.IntervalMilliseconds));
@@ -531,12 +522,18 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         {
             runtimeItem.Timer?.Dispose();
             runtimeItem.Timer = null;
-            runtimeItem.RefreshCancellation.Cancel();
+            lock (runtimeItem.RefreshSync)
+            {
+                runtimeItem.RefreshCancellation?.Cancel();
+                runtimeItem.RefreshCancellation?.Dispose();
+                runtimeItem.RefreshCancellation = null;
+            }
         }
     }
 
-    private async Task RefreshItemAsync(RuntimeItem runtimeItem)
+    private async Task RefreshItemAsync(RuntimeItem runtimeItem, CancellationToken generation)
     {
+        if (generation.IsCancellationRequested) return;
         if (!await runtimeItem.RefreshGate.WaitAsync(0).ConfigureAwait(false))
         {
             benchmarkRecorder?.RecordPeriodicExecutionMetrics(PeriodicExecutionMetrics.OverlapAvoided("system_tray"));
@@ -545,10 +542,8 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
 
         try
         {
-            runtimeItem.RefreshCancellation.Cancel();
-            runtimeItem.RefreshCancellation.Dispose();
-            runtimeItem.RefreshCancellation = new CancellationTokenSource();
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(runtimeItem.RefreshCancellation.Token);
+            if (generation.IsCancellationRequested) return;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(generation);
             timeout.CancelAfter(runtimeItem.Configuration.TimeoutMilliseconds);
 
             var result = await scriptRunner.RunAsync(
@@ -556,16 +551,16 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                 shellConfiguration.ConfigurationDirectory,
                 timeout.Token).ConfigureAwait(false);
 
-            if (isDisposed) return;
-            messageLoop.Post(() => ApplyScriptResult(runtimeItem, result));
+            if (isDisposed || generation.IsCancellationRequested) return;
+            messageLoop.Post(() => { if (!generation.IsCancellationRequested) ApplyScriptResult(runtimeItem, result); });
         }
         catch (Exception exception)
         {
-            if (!isDisposed)
+            if (!isDisposed && !generation.IsCancellationRequested)
             {
-                messageLoop.Post(() => ApplyScriptResult(
+                messageLoop.Post(() => { if (!generation.IsCancellationRequested) ApplyScriptResult(
                     runtimeItem,
-                    SystemTrayScriptOutputResult.Failure(exception.Message)));
+                    SystemTrayScriptOutputResult.Failure(exception.Message)); });
             }
         }
         finally
@@ -648,17 +643,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
             return;
         }
 
-        if (notificationMenuOpen && notificationCenter is not null)
-        {
-            var notificationItems = notificationCenter.GetActive()
-                .Select(notification => new SystemTrayItem(
-                    $"notification:{notification.Id}",
-                    notification.AppName,
-                    string.IsNullOrWhiteSpace(notification.Body) ? notification.Title : $"{notification.Title} — {notification.Body}"))
-                .ToList();
-            state = new SystemTrayState(notificationItems);
-            return;
-        }
         if (inputLanguageMenuOpen)
         {
             var languageItems = inputLanguageSnapshot.Languages
@@ -792,7 +776,7 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         {
             new() { Id = "tenchyshell", Title = "TenchyShell", Text = "Bandeja propia activa", Tooltip = "TenchyShell", Icon = "MS" },
             new() { Id = "terminal", Title = "Terminal", Text = "Abrir terminal configurado", Command = string.Empty },
-            new() { Id = "files", Title = "Yazi", Text = "Abrir administrador de archivos", Command = string.Empty },
+            new() { Id = "files", Title = "Archivos", Text = "Abrir administrador de archivos", Command = string.Empty },
             new() { Id = "browser", Title = "Navegador", Text = "Abrir navegador configurado", Command = string.Empty },
             new() { Id = "network", Title = "Red", Text = "Consultando estado..." },
             new() { Id = "wallpaper", Title = "Fondos", Text = "Cargando imágenes..." },
@@ -809,21 +793,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
             });
         }
         return items;
-    }
-
-    private SystemTrayItemSnapshot CreateNotificationSnapshot()
-    {
-        var count = notificationCenter?.GetActive().Count ?? 0;
-        return new SystemTrayItemSnapshot(
-            "notifications",
-            "Notificaciones",
-            count == 1 ? "1 activa" : $"{count} activas",
-            "Avisos de la sesión",
-            string.Empty,
-            "ok",
-            "open",
-            false,
-            null);
     }
 
     public static string GetNetworkText(NetworkSnapshot? snapshot)
@@ -1105,29 +1074,9 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
             return;
         }
 
-        if (selected.Id.Equals("notifications", StringComparison.OrdinalIgnoreCase) && notificationCenter is not null)
-        {
-            notificationMenuOpen = true;
-            inputLanguageMenuOpen = false;
-            wallpaperMenuOpen = false;
-            minimizedWindowsMenuOpen = false;
-            RebuildState();
-            Invalidate();
-            return;
-        }
-
-        if (selected.Id.Equals("notifications-back", StringComparison.OrdinalIgnoreCase))
-        {
-            notificationMenuOpen = false;
-            RebuildState();
-            Invalidate();
-            return;
-        }
-
         if (selected.Id.Equals("minimized-windows", StringComparison.OrdinalIgnoreCase) && minimizedWindowService is not null)
         {
             minimizedWindowsMenuOpen = true;
-            notificationMenuOpen = false;
             inputLanguageMenuOpen = false;
             wallpaperMenuOpen = false;
             RebuildState();
@@ -1166,32 +1115,7 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                 return;
             }
 
-            var result = minimizedWindowService.RestoreAndFocus(entry);
-            if (result.Succeeded)
-            {
-                logger.Info("Se restauró y enfocó una ventana minimizada desde la bandeja.");
-                Hide();
-            }
-            else if (result.Failure == WorkspaceFocusFailure.InvalidWindow)
-            {
-                minimizedWindowState.Remove(handle);
-                RebuildState();
-                Invalidate();
-            }
-            else
-            {
-                logger.Error(result.Failure == WorkspaceFocusFailure.AccessDenied
-                    ? "Windows rechazó el foco de la ventana minimizada por restricciones de permisos."
-                    : "Windows rechazó el foco de la ventana minimizada.");
-                RebuildState();
-                Invalidate();
-            }
-            return;
-        }
-
-        if (selected.Id.StartsWith("notification:", StringComparison.OrdinalIgnoreCase) && notificationCenter is not null)
-        {
-            notificationCenter.RequestDismiss(selected.Id["notification:".Length..]);
+            _ = RestoreMinimizedWindowAsync(entry);
             return;
         }
 
@@ -1246,10 +1170,10 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                 {
                     var ssid = selected.Id["wifi:".Length..];
                     var wifi = networkSnapshot.WifiNetworks.FirstOrDefault(item => item.Ssid.Equals(ssid, StringComparison.OrdinalIgnoreCase));
-                    var wifiResult = wifi?.IsConnected == true
-                        ? networkService.DisconnectWifi()
-                        : networkService.ConnectWifi(ssid);
-                    if (!wifiResult.Succeeded) logger.Error(wifiResult.Error ?? "No se pudo abrir la configuración Wi-Fi.");
+                    var wifiOperation = wifi?.IsConnected == true
+                        ? networkService.DisconnectWifiAsync()
+                        : networkService.ConnectWifiAsync(ssid);
+                    _ = ReportNetworkOperationAsync(wifiOperation);
                     break;
                 }
                 if (selected.Id.StartsWith("interface:", StringComparison.OrdinalIgnoreCase))
@@ -1259,8 +1183,7 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                         item.Name.Equals(interfaceName, StringComparison.OrdinalIgnoreCase));
                     if (interfaceSnapshot is not null)
                     {
-                        var result = networkService.SetInterfaceEnabled(interfaceName, !interfaceSnapshot.IsOperational);
-                        if (!result.Succeeded) logger.Error(result.Error ?? "No se pudo cambiar el estado de la interfaz.");
+                        _ = ReportNetworkOperationAsync(networkService.SetInterfaceEnabledAsync(interfaceName, !interfaceSnapshot.IsOperational));
                     }
                     break;
                 }
@@ -1270,6 +1193,47 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
                     actions.LaunchApplication(configuredAction.Command, configuredAction.Arguments.ToArray());
                 }
                 break;
+        }
+    }
+
+    private async Task RestoreMinimizedWindowAsync(MinimizedWindowEntry entry)
+    {
+        var pending = minimizedWindowService!.RestoreAndFocusAsync(entry);
+        if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != pending)
+            logger.Error("La restauración de la ventana minimizada sigue pendiente en Windows.");
+        var result = await pending.ConfigureAwait(false);
+        messageLoop.Post(() =>
+        {
+            if (isDisposed) return;
+            if (result.Succeeded)
+            {
+                logger.Info("Se restauró y enfocó una ventana minimizada desde la bandeja.");
+                Hide();
+            }
+            else
+            {
+                if (result.Failure == WorkspaceFocusFailure.InvalidWindow)
+                    minimizedWindowState.Remove(entry.Handle);
+                logger.Error("Windows no pudo restaurar y enfocar la ventana minimizada.");
+                RebuildState();
+                Invalidate();
+            }
+        });
+    }
+
+    private async Task ReportNetworkOperationAsync(Task<NetworkOperationResult> operation)
+    {
+        try
+        {
+            var result = await operation.ConfigureAwait(false);
+            if (result.Succeeded)
+                logger.Info("La operación de red terminó correctamente.");
+            else
+                logger.Error(result.Error ?? "No se pudo completar la operación de red.");
+        }
+        catch (Exception exception)
+        {
+            logger.Error("No se pudo completar la operación de red.", exception);
         }
     }
 
@@ -1373,22 +1337,6 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
     }
 
     private void RebuildStateAndInvalidate() { RebuildState(); Invalidate(); }
-
-    private void OnNotificationCenterChanged(object? sender, NotificationCenterChangedEventArgs args)
-    {
-        if (isDisposed) return;
-        messageLoop.Post(() =>
-        {
-            if (isDisposed) return;
-            var item = runtimeItems.FirstOrDefault(runtimeItem => runtimeItem.Snapshot.Id.Equals("notifications", StringComparison.OrdinalIgnoreCase));
-            if (item is not null) item.Snapshot = CreateNotificationSnapshot();
-            if (isVisible)
-            {
-                RebuildState();
-                Invalidate();
-            }
-        });
-    }
 
     private void DisableAutoHide()
     {
@@ -1526,7 +1474,8 @@ public sealed class SystemTrayService : ISystemTrayService, IDisposable
         public SystemTrayItemConfiguration Configuration { get; }
         public SystemTrayItemSnapshot Snapshot { get; set; }
         public Timer? Timer { get; set; }
-        public CancellationTokenSource RefreshCancellation { get; set; } = new();
+        public object RefreshSync { get; } = new();
+        public CancellationTokenSource? RefreshCancellation { get; set; }
         public SemaphoreSlim RefreshGate { get; } = new(1, 1);
         public DateTimeOffset? LastValidOutputAt { get; set; }
     }

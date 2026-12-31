@@ -31,7 +31,7 @@ Conviene informar dos ámbitos por separado:
 
 1. **Núcleo del shell:** proceso encargado del message loop, hotkeys, ventanas,
    workspaces, foco y recuperación.
-2. **Sesión TenchyShell:** núcleo más TUI, bridge de notificaciones y cualquier
+2. **Sesión TenchyShell:** núcleo más TUI y cualquier
    otro proceso auxiliar iniciado por la configuración evaluada.
 
 ## Observación diagnóstica inicial
@@ -43,7 +43,7 @@ coste fijo que merece atribución, pero no constituyen una línea base oficial:
   302 segundos, equivalentes a cerca del 7,8 % de un núcleo;
 - el conjunto observado rondó 270 MiB de working set: aproximadamente 157 MiB
   del proceso principal, 60 MiB de otro proceso `TenchyShell.exe` y 54 MiB del
-  bridge de notificaciones;
+  un proceso auxiliar;
 - la captura incluyó tres procesos, se tomó desde un árbol de desarrollo y no
   identifica por sí sola qué subsistema produjo el consumo.
 
@@ -108,7 +108,7 @@ versión publicada.
 ### FUT-004 — Ciclo de vida de componentes opcionales
 
 - **Estado:** pendiente de diseño y medición.
-- **Observación:** la TUI, el bridge de notificaciones y la API local amplían el
+- **Observación:** la TUI y la API local amplían el
   coste de sesión aunque no formen parte del manejo básico de ventanas.
 - **Hipótesis:** inicio bajo demanda y terminación limpia de componentes
   deshabilitados o inactivos pueden acercar el reposo al coste del núcleo.

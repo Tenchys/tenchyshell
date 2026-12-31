@@ -1,5 +1,54 @@
 # Protocolo de rendimiento externo — TenchyShell MVP 0.8.7 (esquema 3)
 
+## Captura regional y oscurecimiento
+
+La selección dibuja la instantánea original y aplica una capa negra mediante
+GDI fuera del rectángulo. Un DIB de un píxel sirve de origen para la mezcla.
+Se evita mantener una segunda copia administrada del escritorio. El redondeo
+de GDI puede diferir en un nivel por canal respecto al cálculo anterior.
+La captura completa, el recorte y los destinos usan los píxeles originales.
+
+Para evaluar el cambio, aplicar el protocolo 0.7.6 en Release a una versión
+base con la copia oscurecida y a la variante con mezcla GDI. Mantener equipo,
+monitores, DPI, resolución, configuración y carga iguales. Alternar las
+versiones entre repeticiones y registrar capturas regionales confirmadas y
+canceladas, además de una captura completa como control. Comparar memoria
+privada, conjunto de trabajo, objetos GDI/USER, CPU y latencia hasta mostrar
+la selección y hasta finalizar. Conservar los datos de cada repetición y
+revisar P95, estabilidad de recursos y comportamiento entre monitores.
+
+Los eventos opt-in `screenshot_resource_metrics` son instantáneas del
+proceso completo antes y después de la operación. No aíslan el coste de la
+mezcla ni miden por sí solos CPU, I/O o latencia de presentación. Usar trazas
+externas comparables para atribuir esos costes. No se ha medido una mejora
+con esta variante.
+
+## Almacenamiento de telemetría live
+
+Los procesos coordinan sus escrituras en archivos `live-YYYYMMDD-<id>.jsonl`
+mediante un bloqueo exclusivo por directorio. El resumidor también lee los
+archivos diarios históricos `live-YYYYMMDD.jsonl`. Antes de
+escribir cada línea se comprueba `max_storage_mb`. Cuando se alcanza la cuota,
+el recorder conserva los archivos existentes, registra el límite en el log y
+omite los eventos nuevos hasta que haya espacio disponible. Los eventos
+omitidos no se recuperan. La cuota incluye los archivos históricos reconocidos.
+El recorder conserva los archivos existentes y no elimina archivos vencidos
+automáticamente. Por tanto, `retention_days` no aplica limpieza automática y
+la gestión de archivos antiguos requiere una decisión manual.
+
+Los lectores abren los archivos compartiendo lectura y escritura. Una última
+línea sin salto de línea queda pendiente hasta la siguiente lectura, incluso
+si contiene JSON válido. Las líneas completas con JSON inválido se cuentan
+por separado. El resumen atribuye avisos y errores del log mediante el sufijo
+`[sessionId=…]` y el intervalo de la sesión. Las entradas históricas sin
+identificador se cuentan como incidencias sin atribución dentro del intervalo.
+Los mensajes se muestran únicamente con `-IncludeErrorMessages`.
+
+La exportación conserva los registros válidos del `RunId` solicitado. El
+manifiesto incluye recuentos de líneas inválidas, truncadas y errores de
+lectura. Si la cobertura del origen es incierta o faltan registros de la
+sesión, la captura se marca como inválida para comparaciones concluyentes.
+
 ## Propósito y alcance
 
 Este protocolo crea una línea base reproducible de `TenchyShell.exe` en el
@@ -63,7 +112,7 @@ Cada proceso incluido tiene un rol explícito y cada muestra publica estos
 agregados:
 
 - `Core`: exclusivamente el PID principal.
-- `Auxiliary`: TUI, bridge, terminal de la TUI y demás descendientes iniciados
+- `Auxiliary`: TUI, terminal de la TUI y demás descendientes iniciados
   por el núcleo TenchyShell.
 - `ShellSession`: suma de `Core` y `Auxiliary`.
 - `Tool`: WezTerm/Yazi del workload y sus descendientes.
@@ -182,23 +231,44 @@ smoke test. Si las muestras se guardan pero la limpieza falla, se conserva la
 captura como diagnóstico no oficial y se detiene la ejecución; no se fuerza
 ningún proceso ni se restaura Explorer automáticamente.
 
-Para la sesión oficial, cerrar y volver a iniciar sesión antes de cada captura.
-Ejecutar siempre el mismo comando; el orquestador inspecciona el lote y elige
-la siguiente combinación en el orden equilibrado definido por el protocolo:
+Para una captura candidata a oficial, cerrar y volver a iniciar sesión antes de
+capturar. El orquestador ejecuta únicamente TenchyShell/Idle y requiere un
+identificador de lote propio. No selecciona automáticamente otros grupos:
 
 ```powershell
 .\scripts\invoke-performance-benchmark.ps1 -BatchId "20260820-release-a"
 ```
 
-El benchmark diagnóstico ejecuta únicamente TenchyShell/Idle. Cada ejecución
-usa una carpeta propia y no restaura Explorer. El análisis externo conserva las
-muestras de procesos y produce deltas y posibles sospechosos por PID.
+Cada ejecución usa
+`%LOCALAPPDATA%\TenchyShell\benchmarks\diagnostic\<runId>\`. La captura
+queda en `capture\<BatchId>\` cuando se proporciona un lote, y en
+`capture\` para smoke sin lote. `Idle-run-status.json` registra el resultado
+de fase y la recuperación manual pendiente. También se guardan stdout/stderr,
+el log filtrado y `resource-analysis.json` con deltas por PID. Explorer no se
+restaura automáticamente.
+
+El recolector directo siempre guarda `official=false`. Solo el orquestador
+puede promover una captura individual después de comprobar el ciclo de vida,
+las muestras, los artefactos y el cierre cooperativo. Un smoke completo sigue
+siendo no oficial. La publicación candidata debe identificar el mismo commit
+completo y un árbol limpio en el manifiesto, el checkout y el entorno de la
+captura. La escritura final usa reemplazo atómico; el estado de fase es
+auxiliar y el JSON de captura determina la elegibilidad.
 
 El modo interno `--automated-benchmark` solo es válido junto con
-`--without-explorer` y `--exit-after-seconds`; TenchyShell conserva el
+`--without-explorer` y `--exit-after-seconds`; TenchyShell suprime el
 `LiveBenchmarkRecorder` durante la captura. El orquestador crea una carpeta
-exclusiva por ejecución, copia el log persistente, captura stdout/stderr y
-filtra la telemetría por `sessionId`. No restaura Explorer: si TenchyShell no
+exclusiva por ejecución, copia el log persistente y captura stdout/stderr.
+La integridad de telemetría live se marca como no aplicable cuando el recorder
+está suprimido. Antes de `--check` y después de copiar los artefactos se
+inventarían los archivos `live-*.jsonl` y sus marcadores `.owner` mediante
+SHA-256 por streaming, fuera de las muestras. El bloqueo transitorio queda
+excluido. Se distinguen ausencia, directorio vacío y error. La igualdad
+describe los dos extremos observados y no atribuye escrituras a un proceso.
+Un inventario indeterminado o diferente impide la promoción incluso con el
+recorder suprimido. Cuando se espera una exportación, sus errores de lectura,
+registros inválidos o truncados impiden usar la captura en comparaciones.
+No restaura Explorer: si TenchyShell no
 termina, registra el timeout y deja la recuperación posterior al procedimiento
 manual de la VM o usuario secundario.
 TenchyShell identifica `Shell_TrayWnd`, comprueba su PID propietario y solicita la misma salida cooperativa que ofrece la
@@ -227,16 +297,17 @@ $batchPath = Join-Path $env:LOCALAPPDATA "TenchyShell\benchmarks\v3\$benchmarkBa
   -OutputPath (Join-Path $batchPath "summary.md")
 ```
 
-El resumidor v3 histórico continúa exigiendo las cinco combinaciones; las
-capturas diagnósticas nuevas se revisan mediante `run-status.json` y
-`resource-analysis.json` en su carpeta `runId` y no se mezclan con esa línea
-base comparativa.
+Una captura individual promovida todavía no constituye un lote comparable.
+El resumidor v3 histórico exige las cinco combinaciones en el mismo lote y
+mantiene la separación con v2. La automatización actual no produce las otras
+cuatro combinaciones. Los diagnósticos se revisan mediante
+`Idle-run-status.json` y `resource-analysis.json` en su carpeta `runId`.
 
 ## Pruebas del instrumental
 
 Las pruebas sintéticas validan cuartiles, deltas, denominador cero, matriz
 completa, separación v2/v3, PID Core ausente/duplicado, clasificación de TUI,
-bridge, terminal y workload, sumas exactas, exclusión del observador, captura
+terminal y workload, sumas exactas, exclusión del observador, captura
 incompleta, menos de cinco repeticiones y entornos mezclados:
 
 ```powershell

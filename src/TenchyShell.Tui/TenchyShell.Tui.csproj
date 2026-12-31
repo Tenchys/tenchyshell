@@ -7,5 +7,6 @@
   <ItemGroup>
     <ProjectReference Include="..\TenchyShell.Core\TenchyShell.Core.csproj" />
     <ProjectReference Include="..\TenchyShell.Win32\TenchyShell.Win32.csproj" />
+    <Content Include="..\..\scripts\summarize-live-telemetry.ps1" Link="scripts\summarize-live-telemetry.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 </Project>

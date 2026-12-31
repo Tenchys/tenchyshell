@@ -7,26 +7,63 @@ inicia `explorer.exe` explícitamente si necesitas recuperar su superficie;
 TenchyShell no lo usa como dependencia normal.
 
 Eventos y excepciones quedan en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log`.
-El bridge de notificaciones añade `notification-bridge.log`.
 
 ## Prueba sin Explorer
 
-`--without-explorer` es solo para una VM o usuario secundario. Registra los
-hotkeys de recuperación y solicita el cierre cooperativo de Explorer; no
-modifica Winlogon ni debe ejecutarse en la sesión principal.
+`--without-explorer` es solo para una VM o usuario secundario. Registra
+efectivamente el hotkey de recuperación antes de solicitar el cierre
+cooperativo de Explorer. Durante la transición permanecen operativos el
+splash y el procesamiento de mensajes de Windows.
 
 ```powershell
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer .\config\TenchyShell.without-explorer.example.toml
 ```
 
-El arranque solo continúa cuando `Shell_TrayWnd` y todos los procesos
-`explorer.exe` de la sesión han desaparecido y esa condición se mantiene
-durante 2 segundos. TenchyShell realiza un intento inicial y hasta tres
-reintentos, separados por 2 segundos; si Explorer no termina, aborta el
-arranque con un error observable y nunca termina el proceso a la fuerza.
+El arranque solo continúa cuando la bandeja `Shell_TrayWnd`, la ventana de
+escritorio del shell y todos los procesos `explorer.exe` de la sesión han
+desaparecido y esa condición se mantiene durante 2 segundos. Si queda un
+proceso residual al agotarse la espera cooperativa, TenchyShell informa el
+estado y aborta el arranque. Este es el comportamiento predeterminado.
 
-Si falla una prueba, usa el hotkey de recuperación o ejecuta `explorer.exe`
-desde una terminal. Conserva una terminal funcional antes de detener Explorer.
+### Cierre forzado opcional de un proceso residual
+
+Para validar un arranque inmediatamente después de iniciar sesión en una VM
+o usuario secundario, se puede autorizar explícitamente un intento de cierre
+forzado de Explorer residual.
+
+```powershell
+dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer --force-explorer-residual .\config\TenchyShell.without-explorer.example.toml
+```
+
+Esta opción permite terminar exclusivamente el proceso original identificado
+durante la solicitud cooperativa si permanece vivo al agotarse la espera,
+las superficies del shell están ausentes de forma estable y las
+comprobaciones de identidad, sesión y ventanas visibles son concluyentes.
+Ante un proceso nuevo, una identidad ambigua, una ventana de aplicación,
+una consulta fallida o una cancelación, se interrumpe la ruta forzada.
+Después de solicitar la terminación, TenchyShell comprueba la salida real
+del proceso y la ausencia estable del shell antes de continuar el arranque.
+
+Usa esta opción únicamente en un inicio de sesión controlado y después de
+guardar los datos. Explorer puede alojar extensiones y operaciones de archivo
+pendientes incluso cuando sus ventanas han desaparecido. La terminación
+forzada puede interrumpir ese trabajo.
+
+### Recuperación de la transición
+
+El hotkey `recovery` (por defecto `Ctrl+Alt+Shift+E`) y `Ctrl+C` permiten
+cancelar la transición en curso. Una solicitud cooperativa ya enviada puede
+seguir ejecutándose. Si la sesión necesita recuperar Explorer, debe
+comprobarse que vuelvan el escritorio y la barra de tareas. Conserva una
+terminal funcional antes de detener Explorer. Si el proceso residual
+impide la recuperación, abre el Administrador de tareas con
+`Ctrl+Shift+Esc` para inspeccionar su estado. Desde una terminal se puede
+iniciar Explorer mediante `Start-Process explorer.exe`.
+
+El modo `--automated-benchmark` utiliza únicamente el cierre cooperativo y
+requiere recuperación manual de Explorer al finalizar. La opción
+`--force-explorer-residual` es incompatible con ese modo. Winlogon conserva
+la configuración de Windows en todas estas modalidades.
 
 ## Límites conocidos
 
@@ -34,8 +71,6 @@ desde una terminal. Conserva una terminal funcional antes de detener Explorer.
   enumerarse, moverse, ocultarse o recibir foco como una Win32 normal.
 - La bandeja privada de Explorer no se captura; solo hay elementos propios y
   datos de APIs públicas.
-- Notificaciones requieren permiso por usuario; el icono solo se dibuja si la
-  aplicación origen lo expone.
 - Redes, IME y adaptadores dependen de permisos y políticas de Windows; el
   error debe quedar observable sin terminar el shell.
 
@@ -43,7 +78,7 @@ desde una terminal. Conserva una terminal funcional antes de detener Explorer.
 
 | Ruta | Contenido |
 | --- | --- |
-| `%LOCALAPPDATA%\TenchyShell\logs` | Logs de shell y bridge. |
+| `%LOCALAPPDATA%\TenchyShell\logs` | Logs del shell. |
 | `%LOCALAPPDATA%\TenchyShell\state` | Fondo, migración y caché temporal de iconos. |
 | `%LOCALAPPDATA%\TenchyShell\benchmarks\live` | Telemetría de benchmark, con posible información sensible. |
 | `%LOCALAPPDATA%\TenchyShell\diagnostics` | ETL y salidas de diagnóstico local de activación MSIX; pueden incluir rutas, PID y actividad de la sesión. |

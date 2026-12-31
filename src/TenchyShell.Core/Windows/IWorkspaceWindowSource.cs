@@ -4,6 +4,14 @@ public interface IWorkspaceWindowSource
 {
     int CurrentWorkspace { get; }
 
+    /// <summary>Indica que hay una transición nativa cuyo resultado aún no se conoce.</summary>
+    bool IsTransitionPending => false;
+
+    event EventHandler? TransitionCompleted { add { } remove { } }
+
+    Task<WorkspaceFocusResult> RunFocusOperationAsync(Func<WorkspaceFocusResult> operation) =>
+        Task.FromResult(operation());
+
     IReadOnlyList<IntPtr> GetCurrentWorkspaceWindows();
 
     WorkspaceOperationSnapshot CaptureCurrentWorkspaceSnapshot(string operation = "workspace") =>

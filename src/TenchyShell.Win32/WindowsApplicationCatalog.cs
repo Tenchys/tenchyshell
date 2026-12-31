@@ -64,10 +64,15 @@ public sealed class WindowsApplicationCatalog : IRefreshableApplicationCatalog
                 continue;
             }
 
-            IEnumerable<string> files;
+            IEnumerator<string> files;
             try
             {
-                files = Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories);
+                files = Directory.EnumerateFiles(root, "*.*", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                }).GetEnumerator();
             }
             catch (IOException)
             {
@@ -78,21 +83,32 @@ public sealed class WindowsApplicationCatalog : IRefreshableApplicationCatalog
                 continue;
             }
 
-            foreach (var file in files)
+            using (files)
             {
-                var extension = Path.GetExtension(file);
-
-                if (!extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) &&
-                    !extension.Equals(".url", StringComparison.OrdinalIgnoreCase))
+                while (true)
                 {
-                    continue;
-                }
+                    string file;
+                    try
+                    {
+                        if (!files.MoveNext()) break;
+                        file = files.Current;
+                    }
+                    catch (IOException) { break; }
+                    catch (UnauthorizedAccessException) { break; }
+                    var extension = Path.GetExtension(file);
 
-                var name = Path.GetFileNameWithoutExtension(file);
+                    if (!extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                        !extension.Equals(".url", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-                if (!string.IsNullOrWhiteSpace(name))
-                {
-                    yield return new ApplicationEntry(name, ApplicationActivationKind.Executable, file);
+                    var name = Path.GetFileNameWithoutExtension(file);
+
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        yield return new ApplicationEntry(name, ApplicationActivationKind.Executable, file);
+                    }
                 }
             }
         }
@@ -129,6 +145,7 @@ public sealed class WindowsApplicationCatalog : IRefreshableApplicationCatalog
                 string? name = null;
                 string? path = null;
                 string? appUserModelId = null;
+                string? linkTarget = null;
 
                 try
                 {
@@ -141,23 +158,22 @@ public sealed class WindowsApplicationCatalog : IRefreshableApplicationCatalog
                     // A shell item can disappear or expose incomplete metadata while enumerating.
                 }
 
+                try
+                {
+                    linkTarget = item.ExtendedProperty("System.Link.TargetParsingPath") as string;
+                }
+                catch
+                {
+                    // Not every virtual item exposes a link target.
+                }
+
                 if (string.IsNullOrWhiteSpace(name))
                 {
                     continue;
                 }
 
-                var target = BuildShellTarget(path, appUserModelId);
-
-                if (target is null)
-                {
-                    continue;
-                }
-
-                var kind = target.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase)
-                    ? ApplicationActivationKind.ShellApplication
-                    : ApplicationActivationKind.Executable;
-
-                applications.Add(new ApplicationEntry(name, kind, target, appUserModelId));
+                var application = BuildShellApplication(name, path, appUserModelId, linkTarget, File.Exists);
+                if (application is not null) applications.Add(application);
             }
         }
         catch
@@ -174,19 +190,33 @@ public sealed class WindowsApplicationCatalog : IRefreshableApplicationCatalog
         return applications;
     }
 
-    private static string? BuildShellTarget(string? path, string? appUserModelId)
+    internal static ApplicationEntry? BuildShellApplication(
+        string name, string? path, string? appUserModelId, string? linkTarget, Func<string, bool> fileExists)
     {
-        if (!string.IsNullOrWhiteSpace(path) && path.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
+        if (IsLaunchableFile(path, fileExists))
+            return new ApplicationEntry(name, ApplicationActivationKind.Executable, path!);
+
+        const string prefix = "shell:AppsFolder\\";
+        var pathId = path?.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) == true ? path[prefix.Length..] : null;
+        var packagedId = ApplicationUserModelId.IsPackaged(appUserModelId) ? appUserModelId : pathId;
+        if (ApplicationUserModelId.IsPackaged(packagedId))
         {
-            return path;
+            return new ApplicationEntry(name, ApplicationActivationKind.ShellApplication, prefix + packagedId, packagedId);
         }
 
-        if (!string.IsNullOrWhiteSpace(appUserModelId))
-        {
-            return $"shell:AppsFolder\\{appUserModelId}";
-        }
+        if (IsLaunchableFile(linkTarget, fileExists))
+            return new ApplicationEntry(name, ApplicationActivationKind.Executable, linkTarget!);
 
-        return string.IsNullOrWhiteSpace(path) ? null : path;
+        return null;
+    }
+
+    private static bool IsLaunchableFile(string? path, Func<string, bool> fileExists)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
+        var extension = Path.GetExtension(path);
+        return (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".url", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)) && fileExists(path);
     }
 
     private static void ReleaseComObject(object? value)

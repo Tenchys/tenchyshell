@@ -14,6 +14,3 @@ logs/**/*.log
 # Salidas de publicación
 publish/
 artifacts/
-
-# Documentación local de planificación del entorno Codex
-mds/

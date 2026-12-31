@@ -36,12 +36,6 @@ public static class PerformanceProcessClassifier
         "MinimalShell"
     };
 
-    private static readonly HashSet<string> AuxiliaryNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "TenchyShell.NotificationBridge",
-        "TenchyShellNotificationBridge"
-    };
-
     private static readonly HashSet<string> CommonToolNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "wezterm",
@@ -168,7 +162,7 @@ public static class PerformanceProcessClassifier
     private static bool IsExplicitAuxiliary(string processName)
     {
         var normalized = Normalize(processName);
-        return TenchyShellNames.Contains(normalized) || AuxiliaryNames.Contains(normalized);
+        return TenchyShellNames.Contains(normalized);
     }
 
     private static string Normalize(string processName) =>

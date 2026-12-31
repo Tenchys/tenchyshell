@@ -52,70 +52,72 @@ public sealed class ExternalWidgetCommandRunner : IWidgetCommandRunner
             return WidgetExecutionResult.Failure("El comando del widget está vacío.");
         }
 
-        using var process = new Process
+        var startInfo = new ProcessStartInfo
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = widget.Command,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }
+            FileName = widget.Command,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
         };
-        foreach (var argument in widget.Arguments) process.StartInfo.ArgumentList.Add(argument);
+        foreach (var argument in widget.Arguments) startInfo.ArgumentList.Add(argument);
 
+        ContainedProcess contained;
         try
         {
-            if (!process.Start()) return WidgetExecutionResult.Failure("Windows no inició el comando del widget.");
+            contained = ContainedProcess.Start(startInfo);
         }
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             return WidgetExecutionResult.Failure($"No se pudo iniciar el widget: {exception.Message}");
         }
 
-        var outputTask = ReadLimitedAsync(process.StandardOutput, widget.MaxOutputBytes, cancellationToken);
-        var errorTask = ReadLimitedAsync(process.StandardError, widget.MaxOutputBytes, cancellationToken);
+        using var ownedProcess = contained;
+        var process = contained.Process;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var waitTask = process.WaitForExitAsync(timeout.Token);
-        var completed = await Task.WhenAny(waitTask, Task.Delay(widget.TimeoutMilliseconds, cancellationToken));
-        if (completed != waitTask)
+        timeout.CancelAfter(widget.TimeoutMilliseconds);
+        var outputTask = ReadLimitedAsync(contained.StandardOutput, widget.MaxOutputBytes, timeout.Token);
+        var errorTask = ReadLimitedAsync(contained.StandardError, widget.MaxOutputBytes, timeout.Token);
+        try
         {
-            TryKill(process);
+            await process.WaitForExitAsync(timeout.Token);
+            var output = await outputTask.WaitAsync(timeout.Token);
+            var errorOutput = await errorTask.WaitAsync(timeout.Token);
+            if (process.ExitCode != 0)
+            {
+                var error = string.IsNullOrWhiteSpace(errorOutput.Output)
+                    ? $"El widget terminó con código {process.ExitCode}."
+                    : errorOutput.Output.Trim();
+                return WidgetExecutionResult.Failure(error);
+            }
+
+            return WidgetExecutionResult.Success(output.Output, output.Truncated, ProcessResourceSampler.Capture(process));
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            TryTerminate(contained);
             await AwaitExitQuietly(process);
             return cancellationToken.IsCancellationRequested
                 ? WidgetExecutionResult.Failure("Actualización cancelada.")
                 : WidgetExecutionResult.Failure("El widget superó su tiempo límite.", timedOut: true);
         }
 
-        await waitTask;
-        var output = await outputTask;
-        var errorOutput = await errorTask;
-        var limited = WidgetOutputLimiter.Limit(output, widget.MaxOutputBytes);
-        if (process.ExitCode != 0)
-        {
-            var error = string.IsNullOrWhiteSpace(errorOutput)
-                ? $"El widget terminó con código {process.ExitCode}."
-                : errorOutput.Trim();
-            return WidgetExecutionResult.Failure(error);
-        }
-
-        return WidgetExecutionResult.Success(limited.Output, limited.Truncated, ProcessResourceSampler.Capture(process));
     }
 
-    private static async Task<string> ReadLimitedAsync(
+    private static async Task<(string Output, bool Truncated)> ReadLimitedAsync(
         StreamReader reader,
         int maximumBytes,
         CancellationToken cancellationToken)
     {
         var builder = new StringBuilder();
         var bytes = 0;
+        var truncated = false;
         var buffer = new char[512];
         while (true)
         {
             var count = await reader.ReadAsync(buffer, cancellationToken);
             if (count == 0) break;
-            if (bytes >= maximumBytes) continue;
+            if (bytes >= maximumBytes) { truncated = true; continue; }
             var chunk = new string(buffer, 0, count);
             var chunkBytes = Encoding.UTF8.GetBytes(chunk);
             var remaining = maximumBytes - bytes;
@@ -128,16 +130,17 @@ public sealed class ExternalWidgetCommandRunner : IWidgetCommandRunner
             {
                 builder.Append(Encoding.UTF8.GetString(chunkBytes, 0, remaining));
                 bytes = maximumBytes;
+                truncated = true;
             }
         }
-        return builder.ToString();
+        return (builder.ToString(), truncated);
     }
 
-    private static void TryKill(Process process)
+    private static void TryTerminate(ContainedProcess process)
     {
         try
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            process.Terminate();
         }
         catch (InvalidOperationException) { }
         catch (System.ComponentModel.Win32Exception) { }
@@ -145,7 +148,8 @@ public sealed class ExternalWidgetCommandRunner : IWidgetCommandRunner
 
     private static async Task AwaitExitQuietly(Process process)
     {
-        try { await process.WaitForExitAsync(); }
+        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (InvalidOperationException) { }
+        catch (TimeoutException) { }
     }
 }

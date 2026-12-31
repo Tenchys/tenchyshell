@@ -10,7 +10,7 @@ public sealed class StartupProgressTests
     public void ProductVersionIsCentralized()
     {
         Assert.Equal("TenchyShell", ProductInfo.Name);
-        Assert.Equal("0.8.23", ProductInfo.Version);
+        Assert.Equal("0.9.0", ProductInfo.Version);
     }
 
     [Fact]
@@ -51,6 +51,25 @@ public sealed class StartupProgressTests
         Assert.Equal(StartupProgressStatus.Ready, progress.Snapshot.Status);
         Assert.True(progress.Snapshot.IsReady);
         Assert.Equal(Enum.GetValues<StartupModule>(), progress.Snapshot.CompletedModules);
+    }
+
+    [Fact]
+    public void ExplorerTransitionReportsProgressWithoutCompletingTheModule()
+    {
+        var progress = new StartupProgressState();
+        foreach (var module in new[] { StartupModule.MigrationAndConfiguration, StartupModule.CoreServices })
+        {
+            progress.ReportStarted(module, module.ToString());
+            progress.ReportCompleted(module);
+        }
+        progress.ReportStarted(StartupModule.ExplorerTransition, "Solicitando cierre");
+        progress.ReportProgress(StartupModule.ExplorerTransition, "Proceso residual");
+
+        Assert.Equal("Proceso residual", progress.Snapshot.Message);
+        Assert.Equal(StartupModule.ExplorerTransition, progress.Snapshot.CurrentModule);
+        Assert.Equal(2, progress.Snapshot.CompletedModules.Count);
+        Assert.Throws<InvalidOperationException>(() =>
+            progress.ReportProgress(StartupModule.WorkspacesAndWindowTracking, "Otro módulo"));
     }
 
     [Fact]

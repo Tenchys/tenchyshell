@@ -16,6 +16,9 @@ public sealed class SessionActionService
 
     public ProcessLaunchResult Execute(SessionAction action, bool confirmed)
     {
+        if (action == SessionAction.ExitShell)
+            return ProcessLaunchResult.Failure("El cierre de TenchyShell debe gestionarse desde el ciclo de vida del shell.");
+
         if (!confirmed)
         {
             var confirmationResult = ProcessLaunchResult.Failure("La acción de sesión requiere la confirmación explícita '--confirm'.");

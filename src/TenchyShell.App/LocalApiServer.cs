@@ -1,7 +1,5 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -9,6 +7,7 @@ using System.Threading.Channels;
 using TenchyShell.Core.Diagnostics;
 using TenchyShell.Core.LocalApi;
 using TenchyShell.Core.Logging;
+using TenchyShell.Win32;
 
 namespace TenchyShell.App;
 
@@ -19,6 +18,7 @@ internal sealed class LocalApiServer : IDisposable
     private readonly ILocalApiStateProvider state;
     private readonly ILogger logger;
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
+    private readonly string pipeName;
     private readonly Func<Stream, byte[], Task> writeClientMessage;
     private readonly Func<Stream, Task> flushClientMessage;
     private readonly CancellationTokenSource cancellation = new();
@@ -37,11 +37,12 @@ internal sealed class LocalApiServer : IDisposable
     private int maximumQueueDepth;
     private long nextClientId;
 
-    public LocalApiServer(ILocalApiStateProvider state, ILogger logger, LiveBenchmarkRecorder? benchmarkRecorder = null, Func<Stream, byte[], Task>? writeClientMessage = null, Func<Stream, Task>? flushClientMessage = null)
+    public LocalApiServer(ILocalApiStateProvider state, ILogger logger, LiveBenchmarkRecorder? benchmarkRecorder = null, Func<Stream, byte[], Task>? writeClientMessage = null, Func<Stream, Task>? flushClientMessage = null, string? pipeName = null)
     {
         this.state = state;
         this.logger = logger;
         this.benchmarkRecorder = benchmarkRecorder;
+        this.pipeName = pipeName ?? LocalApiDefaults.PipeName;
         this.writeClientMessage = writeClientMessage ?? ((stream, bytes) => stream.WriteAsync(bytes).AsTask());
         this.flushClientMessage = flushClientMessage ?? (stream => stream.FlushAsync());
         state.StateChanged += OnStateChanged;
@@ -51,7 +52,7 @@ internal sealed class LocalApiServer : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         acceptTask ??= AcceptLoopAsync(cancellation.Token);
-        logger.Info($"API local habilitada en el Named Pipe '{LocalApiDefaults.PipeName}'.");
+        logger.Info($"API local habilitada en el Named Pipe '{pipeName}'.");
     }
 
     public void Dispose()
@@ -61,7 +62,9 @@ internal sealed class LocalApiServer : IDisposable
         state.StateChanged -= OnStateChanged;
         cancellation.Cancel();
         WaitForAcceptTask();
-        lock (clientsGate) foreach (var client in clients.ToArray()) client.Dispose();
+        Client[] activeClients;
+        lock (clientsGate) activeClients = clients.ToArray();
+        foreach (var client in activeClients) client.Dispose();
         WaitForBackgroundTasks();
         connectionSlots.Dispose();
         cancellation.Dispose();
@@ -77,6 +80,12 @@ internal sealed class LocalApiServer : IDisposable
             {
                 pipe = CreatePipe();
                 await pipe.WaitForConnectionAsync(token).ConfigureAwait(false);
+                if (!NamedPipeSessionSecurity.IsClientInCurrentSession(pipe))
+                {
+                    logger.Error("API local: conexión rechazada por pertenecer a otra sesión o no poder verificarla.");
+                    pipe.Dispose();
+                    continue;
+                }
                 if (!await connectionSlots.WaitAsync(0, token).ConfigureAwait(false))
                 {
                     await WriteRejectedConnectionAsync(pipe, token).ConfigureAwait(false);
@@ -98,47 +107,48 @@ internal sealed class LocalApiServer : IDisposable
         }
     }
 
-    private NamedPipeServerStream CreatePipe()
-    {
-        var security = new PipeSecurity();
-        var identity = WindowsIdentity.GetCurrent().User ?? throw new InvalidOperationException("No se pudo obtener el SID del usuario actual.");
-        security.AddAccessRule(new PipeAccessRule(identity, PipeAccessRights.FullControl, AccessControlType.Allow));
-        return NamedPipeServerStreamAcl.Create(LocalApiDefaults.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
-    }
+    private NamedPipeServerStream CreatePipe() =>
+        NamedPipeSessionSecurity.CreateServer(pipeName, NamedPipeServerStream.MaxAllowedServerInstances);
 
     private static Task WriteRejectedConnectionAsync(Stream pipe, CancellationToken token) =>
         pipe.WriteAsync(Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", null, false, null, new LocalApiError("connection_limit", "Se alcanzó el límite de conexiones."))), token).AsTask();
 
-    private void OnStateChanged(object? sender, LocalApiStateChangedEventArgs args)
+    private void OnStateChanged(object? sender, LocalApiStateChangedEventArgs args) => state.ExecuteSerialized(() => Publish(args.Topic));
+
+    private void Publish(string topic)
     {
         lock (publicationGate)
         {
             Client[] interested;
-            lock (clientsGate) interested = clients.Where(client => client.IsSubscribedTo(args.Topic)).ToArray();
+            lock (clientsGate) interested = clients.Where(client => client.IsSubscribedTo(topic)).ToArray();
             if (interested.Length == 0) return;
 
             // Nunca creamos snapshots en cambios sin un cliente interesado.
             var startedAt = Stopwatch.GetTimestamp();
-            var payload = Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "event", null, null, null, null, args.Topic, state.GetSnapshot()));
+            var payload = Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "event", null, null, null, null, topic, state.GetSnapshot()));
             Interlocked.Increment(ref snapshotsBuilt);
             Interlocked.Increment(ref publishedEvents);
             Interlocked.Add(ref publishedBytes, (long)payload.Length * interested.Length);
             foreach (var client in interested) client.EnqueuePublication(payload);
-            RecordTelemetry("local_api_publication", new { topic = args.Topic, subscribers = interested.Length, snapshotDurationMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds });
+            RecordTelemetry("local_api_publication", new { topic, subscribers = interested.Length, snapshotDurationMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds });
         }
     }
 
-    private void Subscribe(Client client, IReadOnlyList<string> topics, string requestId)
+    private void Subscribe(Client client, IReadOnlyList<string> topics, string requestId) => state.ExecuteSerialized(() =>
     {
         lock (publicationGate)
         {
-            client.ReplaceTopics(topics);
-            client.EnqueueResponse(Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", requestId, true, state.GetSnapshot())));
+            // El snapshot y la activación de la suscripción se hacen en el
+            // hilo propietario del estado. Nunca se espera ese hilo con el
+            // candado de publicación retenido desde un cliente.
+            var payload = Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", requestId, true, state.GetSnapshot()));
+            if (payload.Length <= LocalApiDefaults.MaxMessageBytes) client.ReplaceTopics(topics);
+            client.EnqueueResponse(payload, requestId);
             Interlocked.Increment(ref snapshotsBuilt);
             UpdateTopicInterest();
             RecordTelemetry("local_api_subscription", new { subscribers = SubscriberCounts() });
         }
-    }
+    });
 
     private void OnClientClosed(Client client)
     {
@@ -231,7 +241,10 @@ internal sealed class LocalApiServer : IDisposable
         private readonly Action<int, bool> queueUpdated;
         private readonly object topicsGate = new();
         private readonly HashSet<string> topics = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object closeGate = new();
         private readonly Channel<byte[]> outgoing = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(16) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+        private readonly CancellationTokenSource connectionCancellation = new();
+        private bool subscribed;
         private int isClosed;
 
         public Client(long connectionId, NamedPipeServerStream pipe, ILocalApiStateProvider state, ILogger logger, Func<Stream, byte[], Task> writeClientMessage, Func<Stream, Task> flushClientMessage, Action<Client> closed, Action<Client, IReadOnlyList<string>, string> subscribe, Action<int, bool> queueUpdated)
@@ -239,19 +252,21 @@ internal sealed class LocalApiServer : IDisposable
 
         public async Task RunAsync(CancellationToken serverToken)
         {
-            var writer = WriteLoopAsync();
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(serverToken, connectionCancellation.Token);
+            var writer = WriteLoopAsync(lifetime.Token);
             try
             {
-                using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
-                while (!serverToken.IsCancellationRequested && pipe.IsConnected)
+                var reader = new BoundedNdjsonReader(pipe, LocalApiDefaults.MaxMessageBytes);
+                var timeout = TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds);
+                while (!lifetime.IsCancellationRequested && pipe.IsConnected)
                 {
-                    var line = await reader.ReadLineAsync(serverToken).AsTask().WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds), serverToken).ConfigureAwait(false);
+                    var line = await reader.ReadLineAsync(IsSubscribed ? null : timeout, timeout, lifetime.Token).ConfigureAwait(false);
                     if (line is null) break;
-                    if (Encoding.UTF8.GetByteCount(line) > LocalApiDefaults.MaxMessageBytes) { EnqueueResponse(SerializeError(null, "message_too_large", "El mensaje supera el límite permitido.")); break; }
                     Handle(line);
                 }
             }
-            catch (OperationCanceledException) when (serverToken.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (NdjsonMessageTooLargeException) { EnqueueResponse(SerializeError(null, "message_too_large", "El mensaje supera el límite permitido.")); }
             catch (TimeoutException) { EnqueueResponse(SerializeError(null, "timeout", "La solicitud no se completó dentro del timeout.")); }
             catch (Exception) when (Volatile.Read(ref isClosed) != 0) { }
             catch (Exception exception) { logger.Error($"API local: error de lectura en la conexión {connectionId}.", exception); }
@@ -261,19 +276,44 @@ internal sealed class LocalApiServer : IDisposable
                 outgoing.Writer.TryComplete();
                 await writer.ConfigureAwait(false);
                 Dispose();
+                lock (closeGate) connectionCancellation.Dispose();
             }
         }
 
+        private bool IsSubscribed { get { lock (topicsGate) return subscribed; } }
         public bool IsSubscribedTo(string topic) { lock (topicsGate) return Volatile.Read(ref isClosed) == 0 && topics.Contains(topic); }
-        public void ReplaceTopics(IReadOnlyList<string> requested) { lock (topicsGate) { topics.Clear(); foreach (var topic in requested) topics.Add(topic); } }
-        public void EnqueuePublication(byte[] payload) => Enqueue(payload, "cola de publicaciones llena; cliente lento desconectado");
-        public void EnqueueResponse(byte[] payload) => Enqueue(payload, "cola de respuestas llena; cliente desconectado");
+        public void ReplaceTopics(IReadOnlyList<string> requested) { lock (topicsGate) { topics.Clear(); foreach (var topic in requested) if (!string.IsNullOrWhiteSpace(topic)) topics.Add(topic); subscribed = true; } }
+        public void EnqueuePublication(byte[] payload)
+        {
+            if (payload.Length > LocalApiDefaults.MaxMessageBytes)
+            {
+                logger.Error($"API local: publicación demasiado grande; se cerrará la conexión {connectionId}.");
+                Dispose();
+                return;
+            }
+            Enqueue(payload, "cola de publicaciones llena; cliente lento desconectado");
+        }
+
+        public void EnqueueResponse(byte[] payload, string? requestId = null)
+        {
+            if (payload.Length > LocalApiDefaults.MaxMessageBytes)
+            {
+                payload = SerializeError(requestId, "message_too_large", "La respuesta supera el límite permitido.");
+                if (payload.Length > LocalApiDefaults.MaxMessageBytes)
+                    payload = SerializeError(null, "message_too_large", "La respuesta supera el límite permitido.");
+            }
+            Enqueue(payload, "cola de respuestas llena; cliente desconectado");
+        }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref isClosed, 1) != 0) return;
-            outgoing.Writer.TryComplete();
-            pipe.Dispose();
+            lock (closeGate)
+            {
+                if (Interlocked.Exchange(ref isClosed, 1) != 0) return;
+                outgoing.Writer.TryComplete();
+                connectionCancellation.Cancel();
+                pipe.Dispose();
+            }
             closed(this);
         }
 
@@ -284,15 +324,41 @@ internal sealed class LocalApiServer : IDisposable
             catch (JsonException) { EnqueueResponse(SerializeError(null, "invalid_request", "JSON inválido.")); return; }
             if (request is null || string.IsNullOrWhiteSpace(request.Id) || request.Version != LocalApiDefaults.Version)
             { EnqueueResponse(SerializeError(request?.Id, request?.Version == LocalApiDefaults.Version ? "invalid_request" : "unsupported_version", "La solicitud no es válida para el protocolo v1.")); return; }
-            if (request.Type.Equals("subscribe", StringComparison.OrdinalIgnoreCase)) { subscribe(this, request.Topics ?? Array.Empty<string>(), request.Id); return; }
-            if (!request.Type.Equals("request", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(request.Method)) { EnqueueResponse(SerializeError(request.Id, "invalid_request", "Se requiere type=request y method.")); return; }
-            switch (request.Method)
+            var subscribing = string.Equals(request.Type, "subscribe", StringComparison.OrdinalIgnoreCase);
+            try
             {
-                case "workspace.active.get": case "workspaces.get": case "applications.get": case "windows.get": EnqueueResponse(Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", request.Id, true, QueryResult(request.Method)))); break;
-                case "workspace.switch": ExecuteCommand(request, state.SwitchWorkspace); break;
-                case "window.active.move": ExecuteCommand(request, state.MoveActiveWindow); break;
-                default: EnqueueResponse(SerializeError(request.Id, "unknown_method", "Método no soportado.")); break;
+                if (subscribing)
+                {
+                    if (request.Topics is not { Count: > 0 } requested ||
+                        requested.Any(topic => string.IsNullOrWhiteSpace(topic) ||
+                            !LocalApiCapabilityCatalog.Topics.Contains(topic, StringComparer.OrdinalIgnoreCase)))
+                    {
+                        EnqueueResponse(SerializeError(request.Id, "invalid_request", "Se requiere una lista no vacía de temas válidos."), request.Id);
+                        return;
+                    }
+                    subscribe(this, requested, request.Id);
+                    return;
+                }
+                if (!string.Equals(request.Type, "request", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(request.Method)) { EnqueueResponse(SerializeError(request.Id, "invalid_request", "Se requiere type=request y method."), request.Id); return; }
+                switch (request.Method)
+                {
+                    case "workspace.active.get": case "workspaces.get": case "applications.get": case "windows.get": EnqueueResponse(Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", request.Id, true, QueryResult(request.Method))), request.Id); break;
+                    case "workspace.switch": ExecuteCommand(request, state.SwitchWorkspace); break;
+                    case "window.active.move": ExecuteCommand(request, state.MoveActiveWindow); break;
+                    default: EnqueueResponse(SerializeError(request.Id, "unknown_method", "Método no soportado."), request.Id); break;
+                }
             }
+            catch (LocalApiOperationInProgressException exception) when (subscribing)
+            {
+                // Una suscripción iniciada puede encolar su snapshot tarde.
+                // Cerrar la conexión evita dos respuestas para el mismo id.
+                logger.Error("API local: la suscripción excedió su plazo después de comenzar.", exception);
+                Dispose();
+            }
+            catch (LocalApiOperationInProgressException exception)
+            { EnqueueResponse(SerializeError(request.Id, "operation_in_progress", exception.Message), request.Id); }
+            catch (TimeoutException)
+            { EnqueueResponse(SerializeError(request.Id, "timeout", "La operación agotó el plazo antes de obtener un resultado."), request.Id); }
         }
 
         private object QueryResult(string method)
@@ -306,7 +372,7 @@ internal sealed class LocalApiServer : IDisposable
             var workspace = ReadWorkspace(request);
             if (!workspace.HasValue) { EnqueueResponse(SerializeError(request.Id, "invalid_request", "params.workspace debe ser un entero entre 1 y 9.")); return; }
             var result = command(workspace.Value);
-            EnqueueResponse(result.Succeeded ? Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", request.Id, true, new { succeeded = true })) : SerializeError(request.Id, result.ErrorCode ?? "internal_error", result.ErrorMessage ?? "La operación falló."));
+            EnqueueResponse(result.Succeeded ? Serialize(new LocalApiEnvelope(LocalApiDefaults.Version, "response", request.Id, true, new { succeeded = true })) : SerializeError(request.Id, result.ErrorCode ?? "internal_error", result.ErrorMessage ?? "La operación falló."), request.Id);
         }
 
         private void Enqueue(byte[] payload, string reason)
@@ -316,27 +382,42 @@ internal sealed class LocalApiServer : IDisposable
             queueUpdated(outgoing.Reader.Count, false);
         }
 
-        private async Task WriteLoopAsync()
+        private async Task WriteLoopAsync(CancellationToken token)
         {
             var operation = "WriteAsync";
             try
             {
-                await foreach (var bytes in outgoing.Reader.ReadAllAsync().ConfigureAwait(false))
+                await foreach (var bytes in outgoing.Reader.ReadAllAsync(token).ConfigureAwait(false))
                 {
+                    var timeout = TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds);
                     operation = "WriteAsync";
-                    await writeClientMessage(pipe, bytes).ConfigureAwait(false);
+                    await AwaitWriteAsync(writeClientMessage(pipe, bytes), timeout, token).ConfigureAwait(false);
                     operation = "FlushAsync";
-                    await flushClientMessage(pipe).ConfigureAwait(false);
+                    await AwaitWriteAsync(flushClientMessage(pipe), timeout, token).ConfigureAwait(false);
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception) when (Volatile.Read(ref isClosed) != 0) { }
             catch (Exception exception) { logger.Error($"API local: falló {operation} del escritor en la conexión {connectionId}.", exception); Dispose(); }
+        }
+
+        private static async Task AwaitWriteAsync(Task operation, TimeSpan timeout, CancellationToken token)
+        {
+            try { await operation.WaitAsync(timeout, token).ConfigureAwait(false); }
+            catch (Exception) when (!operation.IsCompleted)
+            {
+                // El cierre del pipe cancela una escritura real. Observamos
+                // también un fallo tardío de la operación que excedió su plazo.
+                _ = operation.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
         }
 
         private static int? ReadWorkspace(LocalApiRequest request)
         {
             if (request.Parameters is null || !request.Parameters.TryGetValue("workspace", out var value)) return null;
-            if (value is JsonElement element && element.TryGetInt32(out var number)) return number is >= 1 and <= 9 ? number : null;
+            if (value is JsonElement { ValueKind: JsonValueKind.Number } element && element.TryGetInt32(out var number)) return number is >= 1 and <= 9 ? number : null;
             return value is int numberValue && numberValue is >= 1 and <= 9 ? numberValue : null;
         }
 

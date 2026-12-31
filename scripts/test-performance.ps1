@@ -47,7 +47,6 @@ function New-Sample([string]$Scenario, [double]$CoreCpu, [double]$ToolCpu, [int]
     if ($Scenario -eq "TenchyShell") {
         $processes += New-ProcessRow 11 10 "wezterm-gui" "Auxiliary" 0.5 30MB
         $processes += New-ProcessRow 12 11 "TenchyShell" "Auxiliary" 0.25 20MB
-        $processes += New-ProcessRow 13 4 "TenchyShell.NotificationBridge" "Auxiliary" 0.25 15MB
     }
     $processes += New-ProcessRow 20 99 "wezterm-gui" "Tool" $ToolCpu 50MB
     $processes += New-ProcessRow 21 20 "yazi" "Tool" 0.5 25MB
@@ -93,6 +92,12 @@ function New-Capture([string]$Scenario, [string]$Phase, [bool]$Official = $true)
             )
         }
     }
+    if ($Official) {
+        foreach ($run in $runs) {
+            $pair = @($run.samples)
+            $run.samples = @(foreach ($index in 0..29) { $pair[$index % 2] })
+        }
+    }
     return [ordered]@{
         schemaVersion = 3
         batchId = if ($Official) { "synthetic-official" } else { "" }
@@ -104,7 +109,7 @@ function New-Capture([string]$Scenario, [string]$Phase, [bool]$Official = $true)
         capturedAt = (Get-Date).ToUniversalTime().ToString("O")
         settings = [ordered]@{
             repetitions = $repetitionCount
-            samplesPerRepetition = 2
+            samplesPerRepetition = if ($Official) { 30 } else { 2 }
             intervalMilliseconds = 1000
             warmupSeconds = 10
             interRepetitionSeconds = 15
@@ -158,6 +163,39 @@ function New-Capture([string]$Scenario, [string]$Phase, [bool]$Official = $true)
     }
 }
 
+function Complete-SyntheticCapture($Capture, [string]$Directory) {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($orchestrator, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw ($errors -join "; ") }
+    foreach ($name in @("Test-ReleaseIdentity", "Test-LiveInventoryEndpoint", "Test-LiveInventoryEqual", "Test-RunTelemetryUsable",
+        "Test-PositiveInteger", "Test-SameInstant", "Test-FiniteNonnegativeNumber", "Test-SampleAggregates", "Read-SharedLines",
+        "Get-CaptureDecision", "Publish-CaptureAtomically", "Complete-CapturePublication")) {
+        $definition = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        if ($null -eq $definition) { throw "Función ausente: $name" }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Directory "tenchyshell.log"), "[sessionId=synthetic] ready")
+    [IO.File]::WriteAllText((Join-Path $Directory "resource-analysis.json"), '{"runId":"synthetic"}')
+    $commit = $Capture.environment.gitCommit
+    $manifest = @{ schemaVersion = 1; product = "TenchyShell"; configuration = "Release"; runtime = "win-x64"; gitCommit = $commit; gitDirty = $false }
+    $checkout = @{ commit = $commit; dirty = $false }
+    $inventory = @{ method = "sha256_stream_v1"; scope = "live-*.jsonl_and_owner"; status = "absent"; fileCount = 0; bytes = 0; fingerprint = $null }
+    $lifecycle = @{ runId = "synthetic"; pid = 10; startedAt = $Capture.processPolicy.mainProcessStartedAt
+        ready = $true; exited = $true; exitCode = 0; surfaceAbsent = $true; idleClosed = $true; recorderSuppressed = $true; errors = @() }
+    $integrity = @{ applicable = $false; status = "not_applicable"; reason = "automated_benchmark_recorder_suppressed" }
+    $Capture.official = $false
+    $path = Write-Capture $Directory "initial" $Capture
+    $Capture = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $decision = Complete-CapturePublication $Capture $path $manifest $checkout $inventory $inventory $lifecycle @{ telemetryIntegrity = $integrity } $Directory $Capture.batchId "Idle" ([datetime]::UtcNow)
+    if (-not $decision.official) { throw ($decision.orchestration.errors -join " | ") }
+    $status = Get-Content -LiteralPath (Join-Path $Directory "Idle-run-status.json") -Raw | ConvertFrom-Json
+    if (-not $status.completed -or @($status.errors).Count -ne 0) { throw "El estado de fase no coincide con la publicación." }
+    return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)
+}
+
 function Write-Capture([string]$Directory, [string]$Name, $Capture) {
     if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Path $Directory | Out-Null }
     $path = Join-Path $Directory "$Name.json"
@@ -168,12 +206,13 @@ function Write-Capture([string]$Directory, [string]$Name, $Capture) {
 function Assert-Throws([scriptblock]$Action, [string]$ExpectedText) {
     try {
         & $Action
-        throw "Se esperaba un error que contuviera '$ExpectedText'."
     } catch {
         if ($_.Exception.Message.IndexOf($ExpectedText, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
             throw "Error inesperado. Se esperaba '$ExpectedText' y se obtuvo: $($_.Exception.Message)"
         }
+        return
     }
+    throw "Se esperaba un error que contuviera '$ExpectedText'."
 }
 
 try {
@@ -186,7 +225,11 @@ try {
         @("TenchyShell", "TenchyShellStress")
     )
     foreach ($entry in $matrix) {
-        [void](Write-Capture $validDirectory "$($entry[0])-$($entry[1])" (New-Capture $entry[0] $entry[1]))
+        $capture = New-Capture $entry[0] $entry[1]
+        if ($entry[0] -eq "TenchyShell" -and $entry[1] -eq "Idle") {
+            $capture = Complete-SyntheticCapture $capture (Join-Path $testRoot "promotion")
+        }
+        [void](Write-Capture $validDirectory "$($entry[0])-$($entry[1])" $capture)
     }
     $summaryPath = Join-Path $testRoot "summary.md"
     & $summarizer -InputPath $validDirectory -OutputPath $summaryPath
@@ -195,6 +238,75 @@ try {
         $summary -notmatch "Observador PowerShell/CIM" -or $summary -notmatch "ShellSession" -or $summary -notmatch "N/D") {
         throw "El resumen sintetico no contiene Core/ShellSession, observador, deltas, repeticiones y manejo del denominador cero."
     }
+
+    $idlePath = Join-Path $validDirectory "TenchyShell-Idle.json"
+    Assert-Throws { & $summarizer -InputPath $idlePath } "matriz oficial"
+    $original = [IO.File]::ReadAllText($idlePath)
+    try {
+        foreach ($case in @("missing", "version", "unversioned", "null_version", "null_both", "null_version_only", "null_inventory_only", "commit", "dirty_missing", "dirty_string", "short_commit", "contradiction", "string_boolean", "suppression",
+            "absent_files", "complete_empty", "bad_hash", "string_count", "empty_hash")) {
+            $bad = $original | ConvertFrom-Json
+            switch ($case) {
+                missing { $bad.diagnostic.liveInventory = $null }
+                version { $bad.orchestration.evidenceVersion = 2 }
+                unversioned { $bad.orchestration.PSObject.Properties.Remove("evidenceVersion") }
+                null_version { $bad.orchestration.evidenceVersion = $null }
+                null_both { $bad.orchestration.evidenceVersion = $null; $bad.diagnostic.liveInventory = $null }
+                null_version_only { $bad.orchestration.evidenceVersion = $null; $bad.diagnostic.PSObject.Properties.Remove("liveInventory") }
+                null_inventory_only { $bad.orchestration.PSObject.Properties.Remove("evidenceVersion"); $bad.diagnostic.liveInventory = $null }
+                commit { $bad.orchestration.releaseGitCommit = "a" * 40 }
+                dirty_missing { $bad.environment.PSObject.Properties.Remove("gitDirty") }
+                dirty_string { $bad.environment.gitDirty = "false" }
+                short_commit { $bad.environment.gitCommit = "abc123"; $bad.orchestration.releaseGitCommit = "abc123" }
+                contradiction { $bad.diagnostic.liveInventory.unchanged = $false }
+                string_boolean { $bad.orchestration.liveTelemetryUnchanged = "false" }
+                suppression { $bad.diagnostic.telemetryIntegrity.reason = "unknown" }
+                absent_files { $bad.diagnostic.liveInventory.before.fileCount = 1; $bad.diagnostic.liveInventory.after.fileCount = 1 }
+                complete_empty {
+                    foreach ($endpoint in @($bad.diagnostic.liveInventory.before, $bad.diagnostic.liveInventory.after)) {
+                        $endpoint.status = "complete"; $endpoint.fingerprint = "a" * 64
+                    }
+                }
+                bad_hash {
+                    foreach ($endpoint in @($bad.diagnostic.liveInventory.before, $bad.diagnostic.liveInventory.after)) {
+                        $endpoint.status = "complete"; $endpoint.fileCount = 1; $endpoint.fingerprint = "invalid"
+                    }
+                }
+                string_count { $bad.diagnostic.liveInventory.before.fileCount = "0" }
+                empty_hash {
+                    foreach ($endpoint in @($bad.diagnostic.liveInventory.before, $bad.diagnostic.liveInventory.after)) {
+                        $endpoint.status = "empty"; $endpoint.fingerprint = "a" * 64
+                    }
+                }
+            }
+            $bad | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $idlePath -Encoding utf8
+            Assert-Throws { & $summarizer -InputPath $validDirectory } $(switch ($case) {
+                missing { "evidencia" } version { "evidencia" } unversioned { "evidencia" } commit { "publicación" }
+                null_version { "evidencia" } null_both { "evidencia" } null_version_only { "evidencia" } null_inventory_only { "evidencia" }
+                dirty_missing { "gitDirty" } dirty_string { "gitDirty" } short_commit { "commits" }
+                contradiction { "contradictoria" } string_boolean { "contradictoria" } suppression { "telemetría" }
+                default { "inventario inválido" }
+            })
+        }
+        $historical = $original | ConvertFrom-Json
+        $historical.orchestration.PSObject.Properties.Remove("evidenceVersion")
+        $historical.diagnostic.PSObject.Properties.Remove("liveInventory")
+        $historical.environment.PSObject.Properties.Remove("gitDirty")
+        $historical | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $idlePath -Encoding utf8
+        Assert-Throws { & $summarizer -InputPath $idlePath } "matriz oficial"
+        foreach ($case in @("false", "missing", "string")) {
+            $historical = $original | ConvertFrom-Json
+            $historical.orchestration.PSObject.Properties.Remove("evidenceVersion")
+            $historical.diagnostic.PSObject.Properties.Remove("liveInventory")
+            switch ($case) {
+                false { $historical.orchestration.liveTelemetryUnchanged = $false }
+                missing { $historical.orchestration.PSObject.Properties.Remove("liveTelemetryUnchanged") }
+                string { $historical.orchestration.liveTelemetryUnchanged = "true" }
+            }
+            $historical | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $idlePath -Encoding utf8
+            Assert-Throws { & $summarizer -InputPath $idlePath } "telemetría live permaneció intacta"
+        }
+    } finally { [IO.File]::WriteAllText($idlePath, $original, [Text.UTF8Encoding]::new($false)) }
 
     $invalidDirectory = Join-Path $testRoot "invalid"
     $schema2 = New-Capture "TenchyShell" "Idle" $false

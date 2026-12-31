@@ -2,13 +2,14 @@
 # Modifica los valores y reinicia TenchyShell para aplicarlos.
 
 [terminal]
-command = "wezterm-gui.exe"
-file_manager_arguments = "start --always-new-process --"
+command = "wt.exe"
+file_manager_arguments = "-w new new-tab"
 command_shell = "powershell.exe"
-command_arguments = "start --always-new-process -- {shell} -NoExit -Command"
+command_arguments = "-w new new-tab {shell} -NoExit -Command"
 
 [file_manager]
-command = "yazi.exe"
+command = "explorer.exe"
+use_terminal = false
 
 [launcher]
 enabled = true
@@ -72,10 +73,6 @@ max_storage_mb = 256
 # Duplica el log persistente en stdout/stderr para capturas externas.
 console = false
 
-# Requiere instalar y autorizar el bridge MSIX opcional de notificaciones.
-[notifications]
-enabled = false
-
 # API local opcional para YASB. Usa un Named Pipe sólo del usuario actual.
 [api]
 enabled = true
@@ -118,9 +115,9 @@ tooltip = "Terminal"
 
 [[system_tray.items]]
 id = "files"
-title = "Yazi"
+title = "Explorador de archivos"
 text = "Abrir administrador de archivos"
-tooltip = "Yazi"
+tooltip = "Explorador de archivos"
 
 [[system_tray.items]]
 id = "browser"
@@ -179,6 +176,7 @@ right = 1.0
 bottom = 1.0
 
 [hotkeys]
+override_conflicts = false
 terminal = "Ctrl+Alt+Enter"
 files = "Ctrl+Alt+E"
 launcher = "Ctrl+Alt+Space"
@@ -265,6 +263,18 @@ order = 30
 visible = true
 
 [[dock.categories.items]]
+id = "exit-shell"
+title = "Cerrar TenchyShell"
+action = "exit-shell"
+
+[[dock.categories.items]]
 id = "shutdown"
 title = "Apagar"
 action = "shutdown"
+
+[screenshots]
+# Alt+S selecciona una región. Alt+Shift+S captura todos los monitores.
+enabled = true
+region_hotkey = "Alt+S"
+full_hotkey = "Alt+Shift+S"
+directory = "%LOCALAPPDATA%/TenchyShell/Screenshots"

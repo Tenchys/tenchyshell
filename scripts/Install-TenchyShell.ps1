@@ -122,14 +122,105 @@ function Install-WingetDependency([string]$PackageId, [string]$DisplayName, [str
     }
 }
 
+function Remove-PrivateInstallDirectory([string]$Path, [string]$ExpectedParent) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $directory = Get-Item -LiteralPath $Path -Force
+    if (-not $directory.PSIsContainer -or
+        ([IO.Path]::GetDirectoryName($directory.FullName) -ne $ExpectedParent) -or
+        ($directory.Name -notmatch '^\.TenchyShell\.(stage|backup)\.[0-9a-f]{32}$') -or
+        ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "No se pudo verificar el directorio auxiliar de instalación '$Path'."
+    }
+    Remove-Item -LiteralPath $directory.FullName -Recurse -Force -Confirm:$false
+}
+
+function Install-ReleaseDirectory([string]$Source, [string]$Destination) {
+    $destinationPath = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
+    $separators = [char[]]@('\', '/')
+    if ($destinationPath.TrimEnd($separators) -eq [IO.Path]::GetPathRoot($destinationPath).TrimEnd($separators)) {
+        throw "El destino de instalación no puede ser una raíz del sistema."
+    }
+    $destinationPath = $destinationPath.TrimEnd($separators)
+    $parent = [IO.Path]::GetDirectoryName($destinationPath)
+    if ([string]::IsNullOrWhiteSpace($parent)) { throw "El destino de instalación no puede ser una raíz del sistema." }
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+
+    $suffix = [Guid]::NewGuid().ToString("N")
+    $stage = Join-Path $parent ".TenchyShell.stage.$suffix"
+    $backup = Join-Path $parent ".TenchyShell.backup.$suffix"
+    $originalMoved = $false
+    $installed = $false
+
+    try {
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        if (Test-Path -LiteralPath $destinationPath) {
+            $existing = Get-Item -LiteralPath $destinationPath -Force
+            if (-not $existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "El destino '$destinationPath' no es un directorio de instalación ordinario."
+            }
+
+            # Preserve files already present in an installation, including
+            # local customizations and files outside the current release.
+            foreach ($entry in Get-ChildItem -LiteralPath $destinationPath -Force) {
+                Copy-Item -LiteralPath $entry.FullName -Destination $stage -Recurse -Force
+            }
+        }
+        foreach ($entry in Get-ChildItem -LiteralPath $Source -Force) {
+            Copy-Item -LiteralPath $entry.FullName -Destination $stage -Recurse -Force
+        }
+        foreach ($requiredFile in @("TenchyShell.exe", "TenchyShell.example.toml")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $stage $requiredFile) -PathType Leaf)) {
+                throw "La instalación preparada no contiene '$requiredFile'."
+            }
+        }
+
+        # Staging and backup are siblings so activation is performed by a
+        # directory rename, after all release files were copied successfully.
+        if (Test-Path -LiteralPath $destinationPath) {
+            $currentExecutable = Join-Path $destinationPath "TenchyShell.exe"
+            if (Test-Path -LiteralPath $currentExecutable -PathType Leaf) {
+                $running = @(Get-Process -Name TenchyShell -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $currentExecutable })
+                if ($running.Count -gt 0) { throw "Cierra TenchyShell antes de actualizar la instalación '$destinationPath'." }
+                try {
+                    $probe = [IO.File]::Open($currentExecutable, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                    $probe.Dispose()
+                } catch { throw "La instalación está en uso o bloqueada. Cierra TenchyShell antes de actualizar: $($_.Exception.Message)" }
+            }
+            Move-Item -LiteralPath $destinationPath -Destination $backup
+            $originalMoved = $true
+        }
+        Move-Item -LiteralPath $stage -Destination $destinationPath
+        $installed = $true
+    } catch {
+        if ($originalMoved -and -not $installed) {
+            try {
+                if (Test-Path -LiteralPath $destinationPath) { throw "El destino reapareció durante la actualización." }
+                Move-Item -LiteralPath $backup -Destination $destinationPath
+            } catch {
+                throw "Falló la actualización y no se pudo restaurar la instalación anterior. La copia de recuperación está en '$backup': $($_.Exception.Message)"
+            }
+        }
+        throw
+    } finally {
+        try { Remove-PrivateInstallDirectory $stage $parent } catch { Write-Warning $_.Exception.Message }
+        if ($installed -and $originalMoved) {
+            try { Remove-PrivateInstallDirectory $backup $parent } catch { Write-Warning "La instalación está preparada; queda una copia de recuperación en '$backup': $($_.Exception.Message)" }
+        }
+    }
+}
+
     if (-not $SkipDependencies) {
-        Install-WingetDependency "wez.wezterm" "WezTerm" "wezterm-gui.exe"
-        Install-WingetDependency "sxyazi.yazi" "Yazi" "yazi.exe"
+        Install-WingetDependency "Microsoft.WindowsTerminal" "Windows Terminal" "wt.exe"
+        $arkePath = Join-Path $env:ProgramFiles "Arke\arke.exe"
+        if (Test-Path -LiteralPath $arkePath -PathType Leaf) {
+            Write-Host "Arke está disponible en '$arkePath'."
+        } else {
+            Write-Warning "No se encontró Arke en '$arkePath'. Instálalo o configura [file_manager] con otro gestor."
+        }
     }
 
     if ($PSCmdlet.ShouldProcess($InstallDirectory, "Instalar TenchyShell")) {
-        New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-        Copy-Item -Path (Join-Path $SourceDirectory "*") -Destination $InstallDirectory -Recurse -Force
+        Install-ReleaseDirectory $SourceDirectory $InstallDirectory
     }
 
     if (-not (Test-Path -LiteralPath $userConfig -PathType Leaf)) {

@@ -32,6 +32,14 @@ public sealed class DockNavigationState
                 Order = session.Order, Visible = session.Visible,
                 Items = session.Items.Append(new DockItemConfiguration { Id = "recovery", Title = "Recuperación", Action = "recovery" }).ToArray() };
         }
+        var sessionIndex = categories.FindIndex(c => c.Id.Equals("sesion", StringComparison.OrdinalIgnoreCase));
+        session = categories[sessionIndex];
+        if (!categories.SelectMany(c => c.Items).Any(i => i.Action.Equals("exit-shell", StringComparison.OrdinalIgnoreCase)))
+        {
+            categories[sessionIndex] = new DockCategoryConfiguration { Id = session.Id, Title = session.Title,
+                Order = session.Order, Visible = session.Visible,
+                Items = session.Items.Append(new DockItemConfiguration { Id = "exit-shell", Title = "Cerrar TenchyShell", Action = "exit-shell" }).ToArray() };
+        }
         return new DockNavigationState(categories.OrderBy(c => c.Order).Select(c => new DockNavigationCategory(
             c.Id, c.Title, c.Visible, c.Items.Where(i => i.Visible).Select(i => new DockNavigationItem(i.Id, i.Title, i.Action, i.Visible)).ToArray())));
     }

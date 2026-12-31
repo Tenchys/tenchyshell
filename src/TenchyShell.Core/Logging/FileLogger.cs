@@ -34,6 +34,7 @@ public sealed class FileLogger : ILogger
     private long activeFileBytes;
     private DateTimeOffset lastMaintenanceAt;
     private bool activeFileStateKnown;
+    private bool fileFailureReported;
 
     public bool ConsoleEnabled { get; set; }
 
@@ -58,7 +59,6 @@ public sealed class FileLogger : ILogger
         }
 
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maximumBytes, 0);
-        Directory.CreateDirectory(directory);
         this.logFileName = logFileName;
         this.maximumBytes = maximumBytes;
         this.maximumAge = maximumAge ?? DefaultMaximumAge;
@@ -168,21 +168,15 @@ public sealed class FileLogger : ILogger
                 File.AppendAllText(logFilePath, line);
                 if (activeFileStateKnown) activeFileBytes += lineBytes == 0 ? Encoding.UTF8.GetByteCount(line) : lineBytes;
                 bytesWritten += lineBytes;
-                if (ConsoleEnabled)
-                {
-                    if (string.Equals(level, "ERROR", StringComparison.Ordinal)) Console.Error.Write(line);
-                    else Console.Out.Write(line);
-                }
+                fileFailureReported = false;
+                if (ConsoleEnabled) TryWriteConsole(line, isError: level == "ERROR");
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 if (metricsEnabled) writeFailures++;
-                // El diagnóstico no puede derribar la sesión si el archivo está bloqueado.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                if (metricsEnabled) writeFailures++;
-                // La sesión continúa aunque Windows rechace temporalmente el log.
+                activeFileStateKnown = false;
+                ReportFileFailure(exception);
+                if (ConsoleEnabled || level == "ERROR") TryWriteConsole(line, isError: true);
             }
         }
         finally
@@ -215,6 +209,7 @@ public sealed class FileLogger : ILogger
 
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(logFilePath)!);
             if (File.Exists(logFilePath))
             {
                 var info = new FileInfo(logFilePath);
@@ -243,13 +238,9 @@ public sealed class FileLogger : ILogger
 
             PruneArchives(now);
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            // La rotación es auxiliar y no puede interrumpir el shell.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // La rotación es auxiliar y no puede interrumpir el shell.
+            ReportFileFailure(exception);
         }
         finally
         {
@@ -263,6 +254,11 @@ public sealed class FileLogger : ILogger
     {
         try
         {
+            if (!Directory.Exists(Path.GetDirectoryName(logFilePath)))
+            {
+                activeFileStateKnown = false;
+                return;
+            }
             if (File.Exists(logFilePath))
             {
                 var info = new FileInfo(logFilePath);
@@ -284,6 +280,26 @@ public sealed class FileLogger : ILogger
         catch (UnauthorizedAccessException)
         {
             activeFileStateKnown = false;
+        }
+    }
+
+    private void ReportFileFailure(Exception exception)
+    {
+        if (fileFailureReported) return;
+        fileFailureReported = true;
+        TryWriteConsole($"[ERROR] No se pudo escribir o mantener el log '{logFilePath}': {exception.Message}{Environment.NewLine}", isError: true);
+    }
+
+    private static void TryWriteConsole(string line, bool isError)
+    {
+        try
+        {
+            if (isError) Console.Error.Write(line);
+            else Console.Out.Write(line);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            // El destino de diagnóstico puede cerrarse al mismo tiempo que la sesión.
         }
     }
 

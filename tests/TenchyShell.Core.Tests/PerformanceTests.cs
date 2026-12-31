@@ -95,7 +95,7 @@ public sealed class PerformanceTests
             new PerformanceProcessDescriptor(10, 1, "TenchyShell.exe"),
             new PerformanceProcessDescriptor(11, 10, "wezterm-gui.exe"),
             new PerformanceProcessDescriptor(12, 11, "TenchyShell.exe"),
-            new PerformanceProcessDescriptor(13, 4, "TenchyShell.NotificationBridge.exe"),
+            new PerformanceProcessDescriptor(13, 4, "unrelated.exe"),
             new PerformanceProcessDescriptor(20, 99, "wezterm-gui.exe"),
             new PerformanceProcessDescriptor(21, 20, "yazi.exe"),
             new PerformanceProcessDescriptor(99, 1, "pwsh.exe")
@@ -107,7 +107,7 @@ public sealed class PerformanceTests
         Assert.Equal(PerformanceProcessRole.Core, roles[10]);
         Assert.Equal(PerformanceProcessRole.Auxiliary, roles[11]);
         Assert.Equal(PerformanceProcessRole.Auxiliary, roles[12]);
-        Assert.Equal(PerformanceProcessRole.Auxiliary, roles[13]);
+        Assert.DoesNotContain(13, roles.Keys);
         Assert.Equal(PerformanceProcessRole.Tool, roles[20]);
         Assert.Equal(PerformanceProcessRole.Tool, roles[21]);
         Assert.DoesNotContain(99, roles.Keys);

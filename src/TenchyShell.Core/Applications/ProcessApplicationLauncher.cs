@@ -31,11 +31,15 @@ public sealed class ProcessApplicationLauncher : IApplicationLauncher
 
     public ProcessLaunchResult Launch(ApplicationEntry application)
     {
-        var isPackagedApplication = application.ActivationKind == ApplicationActivationKind.ShellApplication &&
-                                    !string.IsNullOrWhiteSpace(application.AppUserModelId);
+        var isPackagedApplication = application.ActivationKind == ApplicationActivationKind.ShellApplication;
         PackagedApplicationActivationResult? packagedResult = null;
         var result = isPackagedApplication
-            ? (packagedResult = packagedApplicationActivator.Activate(application)).LaunchResult
+            ? (packagedResult = ApplicationUserModelId.IsPackaged(application.AppUserModelId)
+                ? packagedApplicationActivator.Activate(application)
+                : PackagedApplicationActivationResult.Failure(
+                    "La aplicación empaquetada no tiene un AppUserModelId válido.",
+                    unchecked((int)0x80070057), PackagedActivationDiagnosticStage.InputValidation,
+                    "El AppUserModelId no tiene el formato familia!aplicación.")).LaunchResult
             : processLauncher.Launch(new ProcessLaunchRequest(application.Target, application.Arguments));
         benchmarkRecorder?.Record("application_launch_completed", new
         {

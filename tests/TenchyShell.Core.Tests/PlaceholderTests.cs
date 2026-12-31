@@ -5,7 +5,6 @@ using TenchyShell.Core.Configuration;
 using TenchyShell.Core.Diagnostics;
 using TenchyShell.Core.Logging;
 using TenchyShell.Core.Network;
-using TenchyShell.Core.Notifications;
 using TenchyShell.Core.Layout;
 using TenchyShell.Core.Processes;
 using TenchyShell.Core.Session;
@@ -274,51 +273,6 @@ public sealed class PlaceholderTests
     }
 
     [Fact]
-    public void NotificationCenterKeepsSessionHistoryAndSuppressesHistoricalPopup()
-    {
-        var center = new NotificationCenter();
-        NotificationCenterChangedEventArgs? change = null;
-        center.Changed += (_, args) => change = args;
-
-        center.Add(new ShellNotification("1", "app", "Aplicación", "Título", "Cuerpo", DateTimeOffset.UtcNow), showPopup: false);
-
-        var notification = Assert.Single(center.GetActive());
-        Assert.Equal("Aplicación", notification.AppName);
-        Assert.NotNull(change);
-        Assert.True(change!.Added);
-        Assert.False(change.ShowPopup);
-    }
-
-    [Fact]
-    public void NotificationCenterLimitsHistoryAndDropsOversizedIcons()
-    {
-        var center = new NotificationCenter();
-        var normalized = new ShellNotification(
-            "oversized",
-            "app",
-            "Aplicación",
-            "Título",
-            "Cuerpo",
-            DateTimeOffset.UtcNow,
-            new byte[ShellNotification.MaximumIconBytes + 1]).Normalize();
-        Assert.Null(normalized.IconPng);
-
-        for (var index = 0; index <= NotificationCenter.MaximumHistoryItems; index++)
-        {
-            center.Add(new ShellNotification(
-                index.ToString(),
-                "app",
-                "Aplicación",
-                "Título",
-                "Cuerpo",
-                DateTimeOffset.UtcNow.AddSeconds(index)));
-        }
-
-        Assert.Equal(NotificationCenter.MaximumHistoryItems, center.GetActive().Count);
-        Assert.DoesNotContain(center.GetActive(), item => item.Id == "0");
-    }
-
-    [Fact]
     public void SystemTrayAutoDismissSchedulesOnlyForPointerOpenedMenu()
     {
         var state = new SystemTrayAutoDismissState();
@@ -372,11 +326,11 @@ public sealed class PlaceholderTests
 
             Assert.True(result.IsValid);
             Assert.True(result.UsedDefaults);
-            Assert.Equal("wezterm-gui.exe", result.Configuration.Terminal.Command);
-            Assert.Equal("yazi.exe", result.Configuration.FileManager.Command);
+            Assert.Equal("wt.exe", result.Configuration.Terminal.Command);
+            Assert.Equal(Environment.ExpandEnvironmentVariables(FileManagerConfiguration.DefaultCommand), result.Configuration.FileManager.Command);
+            Assert.False(result.Configuration.FileManager.UseTerminal);
             Assert.True(result.Configuration.SystemTray.Enabled);
             Assert.Equal("Ctrl+Alt+T", result.Configuration.SystemTray.Hotkey);
-            Assert.False(result.Configuration.Notifications.Enabled);
         }
         finally
         {
@@ -473,7 +427,6 @@ public sealed class PlaceholderTests
             Assert.Equal("Teclado", result.Configuration.InputLanguage.Title);
             Assert.Equal("full", result.Configuration.InputLanguage.LabelFormat);
             Assert.Equal("Ctrl+Alt+L", result.Configuration.InputLanguage.Hotkey);
-            Assert.True(result.Configuration.Notifications.Enabled);
         }
         finally
         {
@@ -724,11 +677,14 @@ public sealed class PlaceholderTests
             recorder.Start();
             recorder.EndSession(clean: false, reason: "unhandled_exception");
             recorder.EndSession(clean: true, reason: "normal");
+            recorder.Record("after_session_end");
+            Assert.False(recorder.RecordAtMostEverySampleInterval("after_session_end_throttled"));
 
             var text = File.ReadAllText(Assert.Single(Directory.GetFiles(recorder.DirectoryPath, "live-*.jsonl")));
             Assert.Equal(1, text.Split("session_stopped", StringSplitOptions.None).Length - 1);
             Assert.Contains("unhandled_exception", text, StringComparison.Ordinal);
             Assert.Contains("\"clean\":false", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("after_session_end", text, StringComparison.Ordinal);
         }
         finally
         {
@@ -1077,7 +1033,7 @@ public sealed class PlaceholderTests
                 Command = "wezterm.exe",
                 CommandShell = "powershell.exe"
             },
-            FileManager = new FileManagerConfiguration { Command = "yazi.exe" },
+            FileManager = new FileManagerConfiguration { Command = "yazi.exe", UseTerminal = true },
             Applications = new ApplicationConfiguration { Browser = "brave.exe" }
         };
 
@@ -1134,7 +1090,7 @@ public sealed class PlaceholderTests
 
             Assert.False(result.IsValid);
             Assert.NotEmpty(result.Errors);
-            Assert.Equal("wezterm-gui.exe", result.Configuration.Terminal.Command);
+            Assert.Equal("wt.exe", result.Configuration.Terminal.Command);
             Assert.Contains("Configuración inválida", File.ReadAllText(logger.LogFilePath));
         }
         finally
@@ -1345,7 +1301,7 @@ public sealed class PlaceholderTests
         {
             var launcher = new RecordingProcessLauncher();
             var actions = new ShellActions(
-                ShellConfiguration.CreateDefault(),
+                new ShellConfiguration { FileManager = new FileManagerConfiguration { Command = "yazi.exe", UseTerminal = true } },
                 launcher,
                 new FileLogger(directory));
 
@@ -1353,8 +1309,8 @@ public sealed class PlaceholderTests
 
             Assert.True(result.Succeeded);
             Assert.NotNull(launcher.LastRequest);
-            Assert.Equal("wezterm-gui.exe", launcher.LastRequest!.FileName);
-            Assert.Equal(new[] { "start", "--always-new-process", "--", "yazi.exe" }, launcher.LastRequest.Arguments);
+            Assert.Equal("wt.exe", launcher.LastRequest!.FileName);
+            Assert.Equal(new[] { "-w", "new", "new-tab", "yazi.exe" }, launcher.LastRequest.Arguments);
         }
         finally
         {

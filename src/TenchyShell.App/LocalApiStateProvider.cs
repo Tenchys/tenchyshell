@@ -37,24 +37,35 @@ internal sealed class LocalApiStateProvider : ILocalApiStateProvider, IDisposabl
 
     public LocalApiSnapshot GetSnapshot() => OnLoop(BuildSnapshot);
 
+    public void ExecuteSerialized(Action action) => OnLoop(() =>
+    {
+        action();
+        return 0;
+    });
+
     public LocalApiResult SwitchWorkspace(int workspace)
     {
-        var result = OnLoop(() => workspaces.SwitchTo(workspace));
-        return result.Succeeded
-            ? LocalApiResult.Success()
-            : LocalApiResult.Failure("invalid_workspace", result.Error ?? "No se pudo cambiar el workspace.");
+        var result = WaitForTransition(OnLoop(() => workspaces.SwitchToAsync(workspace)));
+        return MapWorkspaceResult(result, "No se pudo cambiar el workspace.");
     }
 
     public LocalApiResult MoveActiveWindow(int workspace)
     {
-        var result = OnLoop(() => workspaces.MoveForegroundTo(workspace));
-        return result.Succeeded
-            ? LocalApiResult.Success()
-            : LocalApiResult.Failure(
-                result.Error?.Contains("ventana activa", StringComparison.OrdinalIgnoreCase) == true
-                    ? "no_foreground_window"
-                    : "window_operation_rejected",
-                result.Error ?? "No se pudo mover la ventana activa.");
+        var result = WaitForTransition(OnLoop(() => workspaces.MoveForegroundToAsync(workspace)));
+        return MapWorkspaceResult(result, "No se pudo mover la ventana activa.");
+    }
+
+    internal static LocalApiResult MapWorkspaceResult(WorkspaceOperationResult result, string fallback)
+    {
+        if (result.Succeeded) return LocalApiResult.Success();
+        var code = result.FailureKind switch
+        {
+            WorkspaceOperationFailure.InvalidWorkspace => "invalid_workspace",
+            WorkspaceOperationFailure.NoForegroundWindow => "no_foreground_window",
+            WorkspaceOperationFailure.OperationInProgress => "operation_in_progress",
+            _ => "window_operation_rejected"
+        };
+        return LocalApiResult.Failure(code, result.Error ?? fallback);
     }
 
     public void SetTopicInterest(string topic, bool interested)
@@ -87,13 +98,26 @@ internal sealed class LocalApiStateProvider : ILocalApiStateProvider, IDisposabl
 
     public void Dispose() => workspaces.StateChanged -= OnWorkspaceStateChanged;
 
+    private static WorkspaceOperationResult WaitForTransition(Task<WorkspaceOperationResult> transition)
+    {
+        try
+        {
+            return transition.WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds))
+                .GetAwaiter().GetResult();
+        }
+        catch (TimeoutException)
+        {
+            throw new LocalApiOperationInProgressException();
+        }
+    }
+
     private void OnWorkspaceStateChanged(object? sender, EventArgs args) =>
         Publish("workspace");
 
     private void Publish(string topic) =>
         StateChanged?.Invoke(this, new LocalApiStateChangedEventArgs(topic));
 
-    private LocalApiSnapshot BuildSnapshot()
+    internal LocalApiSnapshot BuildSnapshot()
     {
         var operation = workspaces.CaptureCurrentWorkspaceSnapshot("local_api");
         var allWindows = operation.WindowsByWorkspace.ToDictionary(
@@ -134,22 +158,25 @@ internal sealed class LocalApiStateProvider : ILocalApiStateProvider, IDisposabl
                 application.AppUserModelId))
             .ToArray();
 
-        return new LocalApiSnapshot(workspaces.CurrentWorkspace, workspaceList, windows, applicationList);
+        return new LocalApiSnapshot(operation.CurrentWorkspace, workspaceList, windows, applicationList);
     }
 
     private T OnLoop<T>(Func<T> action)
     {
         if (messageLoop.IsOnMessageLoopThread) return action();
 
-        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var queuedAt = Stopwatch.GetTimestamp();
-        if (!messageLoop.TryPost(() =>
+        var metrics = benchmarkRecorder is { IsEnabled: true } ? benchmarkRecorder : null;
+        var queuedAt = metrics is not null ? Stopwatch.GetTimestamp() : 0;
+        return LocalApiDispatch.Run(messageLoop.TryPost, () =>
         {
-            var startedAt = Stopwatch.GetTimestamp();
+            var startedAt = metrics is not null ? Stopwatch.GetTimestamp() : 0;
             try
             {
-                completion.SetResult(action());
-                benchmarkRecorder?.RecordAtMostEverySampleInterval("local_api_message_loop_work", new
+                return action();
+            }
+            finally
+            {
+                metrics?.RecordAtMostEverySampleInterval("local_api_message_loop_work", new
                 {
                     queueLatencyMs = Stopwatch.GetElapsedTime(queuedAt, startedAt).TotalMilliseconds,
                     durationMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds,
@@ -157,12 +184,46 @@ internal sealed class LocalApiStateProvider : ILocalApiStateProvider, IDisposabl
                     maximumPendingActions = messageLoop.MaximumPendingActionCount
                 });
             }
+        }, TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds));
+    }
+}
+
+internal static class LocalApiDispatch
+{
+    public static T Run<T>(Func<Action, bool> post, Func<T> action, TimeSpan timeout)
+    {
+        const int pending = 0;
+        const int running = 1;
+        const int cancelled = 2;
+        var state = pending;
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!post(() =>
+        {
+            if (Interlocked.CompareExchange(ref state, running, pending) != pending) return;
+            try { completion.SetResult(action()); }
             catch (Exception exception) { completion.SetException(exception); }
         }))
         {
             throw new InvalidOperationException("El message loop no acepta trabajo para la API local.");
         }
 
-        return completion.Task.WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds)).GetAwaiter().GetResult();
+        try
+        {
+            return completion.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+        }
+        catch (TimeoutException) when (!completion.Task.IsCompleted)
+        {
+            if (Interlocked.CompareExchange(ref state, cancelled, pending) == pending)
+                throw;
+
+            if (completion.Task.IsCompleted)
+                return completion.Task.GetAwaiter().GetResult();
+
+            // Una operación que ya comenzó puede tener efectos aunque expire
+            // la espera del cliente. No se anuncia como cancelada.
+            _ = completion.Task.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw new LocalApiOperationInProgressException();
+        }
     }
 }

@@ -50,9 +50,9 @@ public interface INetworkService
 
     NetworkOperationResult OpenWifiSettings(string? ssid);
 
-    NetworkOperationResult ConnectWifi(string ssid);
+    Task<NetworkOperationResult> ConnectWifiAsync(string ssid, CancellationToken cancellationToken = default);
 
-    NetworkOperationResult DisconnectWifi();
+    Task<NetworkOperationResult> DisconnectWifiAsync(CancellationToken cancellationToken = default);
 
-    NetworkOperationResult SetInterfaceEnabled(string interfaceName, bool enabled);
+    Task<NetworkOperationResult> SetInterfaceEnabledAsync(string interfaceName, bool enabled, CancellationToken cancellationToken = default);
 }

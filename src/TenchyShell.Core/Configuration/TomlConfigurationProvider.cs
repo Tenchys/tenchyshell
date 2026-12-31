@@ -28,6 +28,17 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         {
             var text = File.ReadAllText(path);
             var table = Toml.ToModel<TomlTable>(text);
+            var typeErrors = new List<string>();
+            typeErrors.AddRange(ValidateOptionalComponentTypes(table));
+            typeErrors.AddRange(ValidateTuiTypes(table));
+            typeErrors.AddRange(ValidateLocalApiTypes(table));
+            typeErrors.AddRange(ValidateScreenshotTypes(table));
+            ValidateHotkeyPolicyTypes(table, typeErrors);
+            if (typeErrors.Count > 0)
+            {
+                foreach (var error in typeErrors) logger.Error($"Configuración inválida: {error}");
+                return ConfigurationLoadResult.Invalid(ShellConfiguration.CreateDefault(), typeErrors);
+            }
             var configuration = MapConfiguration(
                 table,
                 Path.GetDirectoryName(Path.GetFullPath(path)) ?? Environment.CurrentDirectory,
@@ -72,7 +83,21 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
     {
         var defaults = ShellConfiguration.CreateDefault();
         var terminal = GetTable(table, "terminal");
+        // Older files could configure only WezTerm's arguments and rely on its former default executable.
+        var legacyTerminalArguments = new[]
+        {
+            GetString(terminal, "file_manager_arguments", string.Empty),
+            GetString(terminal, "command_arguments", string.Empty)
+        }.Any(value => string.Equals(
+            value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(),
+            "start", StringComparison.OrdinalIgnoreCase));
+        var terminalDefaults = new TerminalConfiguration
+        {
+            Command = GetString(terminal, "command", legacyTerminalArguments ? "wezterm-gui.exe" : defaults.Terminal.Command)
+        };
         var fileManager = GetTable(table, "file_manager");
+        // Los TOML anteriores lanzaban el gestor mediante la terminal.
+        var useFileManagerTerminal = GetBoolean(fileManager, "use_terminal", true);
         var launcher = GetTable(table, "launcher");
         var optionals = GetTable(table, "OPTIONALS");
         var applications = GetTable(table, "applications");
@@ -82,9 +107,9 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         var systemTray = GetTable(table, "system_tray");
         var inputLanguage = GetTable(table, "input_language");
         var wallpaper = GetTable(table, "wallpaper");
+        var screenshots = GetTable(table, "screenshots");
         var benchmark = GetTable(table, "benchmark");
         var logging = GetTable(table, "logging");
-        var notifications = GetTable(table, "notifications");
         var dock = GetTable(table, "dock");
         var tui = GetTable(table, "tui");
         var api = GetTable(table, "api");
@@ -100,19 +125,28 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
                 ? Environment.CurrentDirectory
                 : configurationDirectory,
             ConfigurationPath = configurationPath,
+            Screenshots = new ScreenshotConfiguration
+            {
+                Enabled = GetBoolean(screenshots, "enabled", defaults.Screenshots.Enabled),
+                RegionHotkey = GetString(screenshots, "region_hotkey", defaults.Screenshots.RegionHotkey),
+                FullHotkey = GetString(screenshots, "full_hotkey", defaults.Screenshots.FullHotkey),
+                Directory = Environment.ExpandEnvironmentVariables(GetString(screenshots, "directory", defaults.Screenshots.Directory))
+            },
             Terminal = new TerminalConfiguration
             {
-                Command = GetString(terminal, "command", defaults.Terminal.Command),
+                Command = terminalDefaults.Command,
                 FileManagerArguments = GetString(
                     terminal,
                     "file_manager_arguments",
-                    defaults.Terminal.FileManagerArguments),
+                    terminalDefaults.FileManagerArguments),
                 CommandShell = GetString(terminal, "command_shell", defaults.Terminal.CommandShell),
-                CommandArguments = GetString(terminal, "command_arguments", defaults.Terminal.CommandArguments)
+                CommandArguments = GetString(terminal, "command_arguments", terminalDefaults.CommandArguments)
             },
             FileManager = new FileManagerConfiguration
             {
-                Command = GetString(fileManager, "command", defaults.FileManager.Command)
+                Command = Environment.ExpandEnvironmentVariables(GetString(
+                    fileManager, "command", useFileManagerTerminal ? "yazi.exe" : defaults.FileManager.Command)),
+                UseTerminal = useFileManagerTerminal
             },
             Launcher = new LauncherConfiguration
             {
@@ -203,10 +237,6 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
             {
                 Console = GetBoolean(logging, "console", defaults.Logging.Console)
             },
-            Notifications = new NotificationConfiguration
-            {
-                Enabled = GetBoolean(notifications, "enabled", defaults.Notifications.Enabled)
-            },
             Dock = GetDockConfiguration(table, dock, defaults.Dock),
             Tui = new TuiConfiguration
             {
@@ -220,6 +250,7 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
             },
             Hotkeys = new HotkeyConfiguration
             {
+                OverrideConflicts = GetBoolean(hotkeys, "override_conflicts", defaults.Hotkeys.OverrideConflicts),
                 Terminal = GetString(hotkeys, "terminal", defaults.Hotkeys.Terminal),
                 Files = GetString(hotkeys, "files", defaults.Hotkeys.Files),
                 Launcher = GetString(hotkeys, "launcher", defaults.Hotkeys.Launcher),
@@ -270,6 +301,15 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         AddRequiredError(errors, "hotkeys.browser", configuration.Hotkeys.Browser);
         AddRequiredError(errors, "hotkeys.close_window", configuration.Hotkeys.CloseWindow);
         AddRequiredError(errors, "hotkeys.recovery", configuration.Hotkeys.Recovery);
+        if (!ScreenshotDirectory.IsValid(configuration.Screenshots.Directory))
+            errors.Add("'screenshots.directory' debe ser una ruta absoluta de unidad local, sin recorrido ni variables sin resolver.");
+        if (configuration.Screenshots.Enabled)
+        {
+            if (!HotkeySyntax.TryParse(configuration.Screenshots.RegionHotkey, out _, out var regionError))
+                errors.Add($"'screenshots.region_hotkey' no es válido. {regionError}");
+            if (!HotkeySyntax.TryParse(configuration.Screenshots.FullHotkey, out _, out var fullError))
+                errors.Add($"'screenshots.full_hotkey' no es válido. {fullError}");
+        }
         ValidateDock(errors, configuration.Dock);
         if (configuration.Benchmark.Enabled)
         {
@@ -346,7 +386,8 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
             var layoutErrors = LayoutZoneValidator.Validate(configuration.Layout.Zones, configuration.Layout.MaxZones);
             errors.AddRange(layoutErrors.Errors);
 
-            if (configuration.Layout.ZoneNumberSizePercent <= 0 ||
+            if (!double.IsFinite(configuration.Layout.ZoneNumberSizePercent) ||
+                configuration.Layout.ZoneNumberSizePercent <= 0 ||
                 configuration.Layout.ZoneNumberSizePercent > 25)
             {
                 errors.Add("'layout.zone_number_size_percent' debe ser mayor que 0 y no superar 25.");
@@ -516,8 +557,8 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         var categoryIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var categoryOrders = new HashSet<int>();
         var allowedCategories = new HashSet<string>(new[] { "equipo", "aplicaciones", "sesion" }, StringComparer.OrdinalIgnoreCase);
-        var allowedActions = new HashSet<string>(new[] { "network", "wallpaper", "input-language", "windows", "terminal", "files", "browser", "launcher", "logout", "shutdown", "restart", "recovery" }, StringComparer.OrdinalIgnoreCase);
-        var allowedItems = new HashSet<string>(new[] { "network", "wallpaper", "input-language", "windows", "terminal", "files", "browser", "launcher", "logout", "shutdown", "restart", "recovery" }, StringComparer.OrdinalIgnoreCase);
+        var allowedActions = new HashSet<string>(new[] { "network", "wallpaper", "input-language", "windows", "terminal", "files", "browser", "launcher", "logout", "shutdown", "restart", "recovery", "exit-shell" }, StringComparer.OrdinalIgnoreCase);
+        var allowedItems = new HashSet<string>(allowedActions, StringComparer.OrdinalIgnoreCase);
         foreach (var category in dock.Categories)
         {
             if (string.IsNullOrWhiteSpace(category.Id)) errors.Add("'dock.categories.id' no puede estar vacío.");
@@ -553,6 +594,32 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         }
     }
 
+    private static void ValidateHotkeyPolicyTypes(TomlTable table, ICollection<string> errors)
+    {
+        if (table.TryGetValue("hotkeys", out var value) && value is not TomlTable)
+        {
+            errors.Add("'hotkeys' debe ser una tabla.");
+            return;
+        }
+        AddBooleanTypeError(errors, GetTable(table, "hotkeys"), "override_conflicts", "hotkeys");
+    }
+
+    private static IReadOnlyList<string> ValidateScreenshotTypes(TomlTable table)
+    {
+        var errors = new List<string>();
+        if (table.TryGetValue("screenshots", out var value) && value is not TomlTable)
+        {
+            errors.Add("'screenshots' debe ser una tabla.");
+            return errors;
+        }
+        var screenshots = GetTable(table, "screenshots");
+        AddBooleanTypeError(errors, screenshots, "enabled", "screenshots");
+        AddStringTypeError(errors, screenshots, "region_hotkey", "screenshots");
+        AddStringTypeError(errors, screenshots, "full_hotkey", "screenshots");
+        AddStringTypeError(errors, screenshots, "directory", "screenshots");
+        return errors;
+    }
+
     private static IReadOnlyList<string> ValidateOptionalComponentTypes(TomlTable table)
     {
         var errors = new List<string>();
@@ -567,8 +634,14 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         var errors = new List<string>();
         var tui = GetTable(table, "tui");
         AddBooleanTypeError(errors, tui, "enabled", "tui");
-        if (!tui.TryGetValue("widgets", out var value) || value is not TomlTableArray array)
+        if (!tui.TryGetValue("widgets", out var value))
         {
+            return errors;
+        }
+        if (value is TomlArray { Count: 0 }) return errors;
+        if (value is not TomlTableArray array)
+        {
+            errors.Add("'tui.widgets' debe ser un array de tablas.");
             return errors;
         }
 
@@ -663,38 +736,53 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         _ => TuiWidgetType.Unknown
     };
 
-    private static TomlTable GetTable(TomlTable table, string key) =>
-        table.TryGetValue(key, out var value) && value is TomlTable nested
-            ? nested
-            : new TomlTable();
+    private static TomlTable GetTable(TomlTable table, string key)
+    {
+        if (!table.TryGetValue(key, out var value)) return new TomlTable();
+        return value as TomlTable ?? throw new FormatException($"'{key}' debe ser una tabla TOML.");
+    }
 
-    private static string GetString(TomlTable table, string key, string fallback) =>
-        table.TryGetValue(key, out var value) && value is string text
-            ? text
-            : fallback;
+    private static string GetString(TomlTable table, string key, string fallback)
+    {
+        if (!table.TryGetValue(key, out var value)) return fallback;
+        return value is string text ? text : throw new FormatException($"'{key}' debe ser texto.");
+    }
 
-    private static bool GetBoolean(TomlTable table, string key, bool fallback) =>
-        table.TryGetValue(key, out var value) && value is bool boolean
-            ? boolean
-            : fallback;
+    private static bool GetBoolean(TomlTable table, string key, bool fallback)
+    {
+        if (!table.TryGetValue(key, out var value)) return fallback;
+        return value is bool boolean ? boolean : throw new FormatException($"'{key}' debe ser booleano.");
+    }
 
-    private static int GetInt(TomlTable table, string key, int fallback) =>
-        table.TryGetValue(key, out var value) && value is long number && number <= int.MaxValue && number >= int.MinValue
+    private static int GetInt(TomlTable table, string key, int fallback)
+    {
+        if (!table.TryGetValue(key, out var value)) return fallback;
+        return value is long number && number <= int.MaxValue && number >= int.MinValue
             ? (int)number
-            : fallback;
+            : throw new FormatException($"'{key}' debe ser un entero de 32 bits.");
+    }
 
-    private static double GetDouble(TomlTable table, string key, double fallback) =>
-        table.TryGetValue(key, out var value) && value is double number
-            ? number
-            : table.TryGetValue(key, out value) && value is long integer
-                ? integer
-                : fallback;
+    private static double GetDouble(TomlTable table, string key, double fallback)
+    {
+        if (!table.TryGetValue(key, out var value)) return fallback;
+        return value switch
+        {
+            double number => number,
+            long integer => integer,
+            _ => throw new FormatException($"'{key}' debe ser un número.")
+        };
+    }
 
     private static IReadOnlyList<LayoutZone> GetLayoutZones(TomlTable layout)
     {
-        if (!layout.TryGetValue("zones", out var value) || value is not TomlTableArray array)
+        if (!layout.TryGetValue("zones", out var value))
         {
             return Array.Empty<LayoutZone>();
+        }
+        if (value is TomlArray { Count: 0 }) return Array.Empty<LayoutZone>();
+        if (value is not TomlTableArray array)
+        {
+            throw new FormatException("'layout.zones' debe ser un array de tablas.");
         }
 
         var zones = new List<LayoutZone>();
@@ -720,9 +808,14 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
 
     private static IReadOnlyList<SystemTrayItemConfiguration> GetSystemTrayItems(TomlTable systemTray)
     {
-        if (!systemTray.TryGetValue("items", out var value) || value is not TomlTableArray array)
+        if (!systemTray.TryGetValue("items", out var value))
         {
             return Array.Empty<SystemTrayItemConfiguration>();
+        }
+        if (value is TomlArray { Count: 0 }) return Array.Empty<SystemTrayItemConfiguration>();
+        if (value is not TomlTableArray array)
+        {
+            throw new FormatException("'system_tray.items' debe ser un array de tablas.");
         }
 
         var items = new List<SystemTrayItemConfiguration>();
@@ -758,16 +851,12 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
         foreach (var group in groups)
         {
             if (group.Value is not TomlTable actionTable)
-            {
-                continue;
-            }
+                throw new FormatException($"'system_tray.actions.{group.Key}' debe ser una tabla.");
 
             foreach (var action in actionTable)
             {
                 if (action.Value is not TomlTable actionConfiguration)
-                {
-                    continue;
-                }
+                    throw new FormatException($"'system_tray.actions.{group.Key}.{action.Key}' debe ser una tabla.");
 
                 actions[$"{group.Key}.{action.Key}"] = new SystemTrayActionConfiguration
                 {
@@ -782,11 +871,12 @@ public sealed class TomlConfigurationProvider : IConfigurationProvider
 
     private static IReadOnlyList<string> GetStringArray(TomlTable table, string key)
     {
-        if (!table.TryGetValue(key, out var value) || value is not TomlArray array)
+        if (!table.TryGetValue(key, out var value))
         {
             return Array.Empty<string>();
         }
-
-        return array.OfType<string>().ToArray();
+        if (value is not TomlArray array || array.Any(item => item is not string))
+            throw new FormatException($"'{key}' debe ser un array de textos.");
+        return array.Cast<string>().ToArray();
     }
 }

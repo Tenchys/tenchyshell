@@ -5,7 +5,6 @@ using TenchyShell.Core.Configuration;
 using TenchyShell.Core.Diagnostics;
 using TenchyShell.Core.Logging;
 using TenchyShell.Core.Network;
-using TenchyShell.Core.Notifications;
 using TenchyShell.Core.Layout;
 using TenchyShell.Core.Processes;
 using TenchyShell.Core.Session;
@@ -21,6 +20,12 @@ namespace TenchyShell.App;
 
 internal sealed class ShellHost : IDisposable
 {
+    private readonly SupervisorClient? supervisor;
+    private readonly StartupHotkeyNotice startupHotkeyNotice = new();
+    private readonly bool showStartupHotkeyNotice;
+    private StartupNoticeWindow? startupNoticeWindow;
+    private readonly DeferredStopState deferredStop = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TenchyShell.Core.Session.WindowOwnership> supervisedHidden = new();
     private const int RecoveryHotkeyId = 1;
     private const int LauncherHotkeyId = 2;
     private const int TerminalHotkeyId = 3;
@@ -43,6 +48,9 @@ internal sealed class ShellHost : IDisposable
     private const int WindowSwitcherHotkeyId = 70;
     private const int SystemTrayHotkeyId = 71;
     private const int InputLanguageHotkeyId = 72;
+    private const int RegionScreenshotHotkeyId = 73;
+    private const int FullScreenshotHotkeyId = 74;
+    private ScreenshotController? screenshotController;
 
     private readonly ShellConfiguration configuration;
     private readonly OptionalComponentsSelection optionalComponents;
@@ -56,6 +64,9 @@ internal sealed class ShellHost : IDisposable
     private readonly LauncherWindow? launcherWindow;
     private readonly IWindowService windowService;
     private readonly bool stopExplorerAfterHotkeys;
+    private readonly bool allowForcedExplorerTermination;
+    private readonly bool suppressAutomaticExplorerRecovery;
+    private readonly CancellationTokenSource explorerTransitionCancellation = new();
     private readonly bool startTui;
     private readonly string effectiveConfigurationPath;
     private readonly WorkspaceManager workspaceManager;
@@ -79,17 +90,26 @@ internal sealed class ShellHost : IDisposable
     private readonly IStartupProgressReporter? startupProgress;
     private bool abnormalTermination;
     private string terminationReason = "normal";
-    private readonly NotificationCenter notificationCenter;
-    private readonly NotificationCenterMetrics? notificationCenterMetrics;
-    private readonly NotificationBridgeClient? notificationBridgeClient;
-    private readonly NotificationWindow? notificationWindow;
-    private bool notificationFlowStopped;
     private readonly WindowsApplicationCatalog? localApiApplicationCatalog;
     private readonly LocalApiStateProvider? localApiStateProvider;
     private readonly LocalApiServer? localApiServer;
     private readonly LocalApiWindowChangeMonitor? localApiWindowMonitor;
     private readonly LocalApiApplicationWatcher? localApiApplicationWatcher;
     private bool isDisposed;
+    private int workspaceShutdownInProgress;
+    private Task<bool>? workspaceShutdownTask;
+    private readonly object workspaceShutdownGate = new();
+    private int supervisorExitRetryScheduled;
+    private int packagedLaunchInProgress;
+    private bool explorerTransitionInProgress;
+    private bool sessionReady;
+    private bool closeAfterExplorerRecovery;
+    private bool explorerRecoveryRequested;
+    private bool explorerRecoveryInProgress;
+    private bool explorerStoppedByShell;
+    private Task? explorerTransitionTask;
+    private Task? explorerRecoveryTask;
+    private readonly ExplorerRecoveryCoordinator explorerRecovery;
 
     public ShellHost(
         ShellConfiguration configuration,
@@ -99,11 +119,20 @@ internal sealed class ShellHost : IDisposable
         string? effectiveConfigurationPath = null,
         string? sessionId = null,
         bool suppressLiveBenchmark = false,
-        IStartupProgressReporter? startupProgress = null)
+        IStartupProgressReporter? startupProgress = null,
+        bool allowForcedExplorerTermination = false,
+        SupervisorClient? supervisor = null,
+        bool showStartupHotkeyNotice = false)
     {
+        this.supervisor = supervisor;
+        this.showStartupHotkeyNotice = showStartupHotkeyNotice;
+        if (supervisor is not null) supervisor.WindowInvalidated += ForgetSupervisedWindow;
         this.configuration = configuration;
         this.logger = logger;
+        explorerRecovery = new ExplorerRecoveryCoordinator(RestoreExplorerCore);
         this.stopExplorerAfterHotkeys = stopExplorerAfterHotkeys;
+        this.allowForcedExplorerTermination = allowForcedExplorerTermination;
+        suppressAutomaticExplorerRecovery = suppressLiveBenchmark;
         this.startTui = startTui;
         this.sessionId = string.IsNullOrWhiteSpace(sessionId) ? Guid.NewGuid().ToString("N") : sessionId;
         this.startupProgress = startupProgress;
@@ -120,7 +149,13 @@ internal sealed class ShellHost : IDisposable
             logger.Error($"No se pudo habilitar la conciencia DPI por monitor: {dpiError}");
         }
 
-        messageLoop = new MessageLoopHost();
+        messageLoop = new MessageLoopHost(() => logger.Error("El message loop rechazó una acción."));
+        if (supervisor is not null)
+        {
+            supervisor.SupervisorUnavailable += OnSupervisorUnavailable;
+            supervisor.SessionResumed += OnSessionResumed;
+        }
+        supervisor?.Attach(messageLoop);
         stabilityMetrics = new SessionStabilityMetrics();
         benchmarkRecorder = new LiveBenchmarkRecorder(
             configuration.Benchmark,
@@ -145,32 +180,16 @@ internal sealed class ShellHost : IDisposable
             ? new LauncherWindow(applicationCatalog!)
             : null;
         desktopAreaPolicy = new DesktopAreaPolicy();
-        notificationCenterMetrics = configuration.Notifications.Enabled && benchmarkRecorder.IsEnabled
-            ? new NotificationCenterMetrics(enabled: true)
-            : null;
-        notificationCenter = new NotificationCenter(notificationCenterMetrics);
-        notificationBridgeClient = configuration.Notifications.Enabled ? new NotificationBridgeClient(logger) : null;
-        notificationWindow = configuration.Notifications.Enabled
-            ? new NotificationWindow(
-                notificationCenter,
-                logger,
-                messageLoop,
-                desktopAreaPolicy,
-                benchmarkRecorder.IsEnabled ? benchmarkRecorder.RecordNotificationSurfaceMetrics : null)
-            : null;
         if (applicationLauncher is not null)
         {
             applicationLauncher.PackagedApplicationActivationFailed += OnPackagedApplicationActivationFailed;
         }
-        if (notificationBridgeClient is not null)
-        {
-            notificationBridgeClient.NotificationReceived += OnNotificationReceived;
-            notificationBridgeClient.NotificationRemoved += notificationCenter.Remove;
-            notificationCenter.DismissRequested += notificationBridgeClient.Dismiss;
-        }
         windowService = new WindowService(desktopAreaPolicy: desktopAreaPolicy);
-        workspaceWindowService = new WorkspaceWindowService(benchmarkRecorder, logger);
+        workspaceWindowService = new WorkspaceWindowService(benchmarkRecorder, logger,
+            supervisor is null ? null : SetManagedVisibility,
+            supervisor is null ? null : IsSupervisedVisibilityOwned);
         workspaceManager = new WorkspaceManager(workspaceWindowService, logger, benchmarkRecorder);
+        workspaceManager.StateChanged += OnWorkspaceManagerChanged;
         if (configuration.Api.Enabled)
         {
             localApiApplicationCatalog = applicationCatalog ?? new WindowsApplicationCatalog();
@@ -201,7 +220,8 @@ internal sealed class ShellHost : IDisposable
                 messageLoop,
                 workspaceManager,
                 workspaceWindowService,
-                logger)
+                logger,
+                restoreOnDispose: false)
             : null;
         minimizedWindowService = optionalComponents.DockEnabled
             ? new MinimizedWindowService(
@@ -218,10 +238,11 @@ internal sealed class ShellHost : IDisposable
                 configuration.Layout.ZoneNumberSizePercent,
                 logger,
                 desktopAreaPolicy,
-                benchmarkRecorder)
+                benchmarkRecorder,
+                PlaceCapturedWindowAsync)
             : null;
         windowSwitcherWindow = configuration.WindowSwitcher.Enabled
-            ? new WindowSwitcherWindow(workspaceManager, workspaceWindowService, configuration.WindowSwitcher, logger, benchmarkRecorder, stabilityMetrics)
+            ? new WindowSwitcherWindow(workspaceManager, workspaceWindowService, configuration.WindowSwitcher, logger, benchmarkRecorder, stabilityMetrics, messageLoop)
             : null;
         windowSwitcherAltTabHook = configuration.WindowSwitcher.Enabled && IsAltTabHotkey(configuration.WindowSwitcher.Hotkey)
             ? new WindowSwitcherAltTabHook(messageLoop, windowSwitcherWindow!, logger)
@@ -241,7 +262,6 @@ internal sealed class ShellHost : IDisposable
             messageLoop,
             desktopAreaPolicy,
             benchmarkRecorder,
-            configuration.Notifications.Enabled ? notificationCenter : null,
             minimizedWindowService);
     }
 
@@ -249,7 +269,6 @@ internal sealed class ShellHost : IDisposable
 
     public int Run(
         int? exitAfterSeconds = null,
-        bool showBenchmarkTestNotification = false,
         PackagedActivationDiagnosticOptions? packagedDiagnostic = null)
     {
         Timer? automaticStopTimer = null;
@@ -261,6 +280,8 @@ internal sealed class ShellHost : IDisposable
         messageLoop.HotkeyPressed += OnHotkeyPressed;
         messageLoop.HotkeyRegistered += OnHotkeyRegistered;
         messageLoop.HotkeyRegistrationFailed += OnHotkeyRegistrationFailed;
+        messageLoop.HotkeyIntercepted += OnHotkeyIntercepted;
+        messageLoop.HotkeyInterceptionFailed += OnHotkeyInterceptionFailed;
         if (launcherWindow is not null)
         {
             launcherWindow.ApplicationSelected += OnApplicationSelected;
@@ -274,139 +295,182 @@ internal sealed class ShellHost : IDisposable
             systemTrayService.VisibilityChanged += OnSystemTrayVisibilityChanged;
         }
 
+        void PrepareSessionModules()
+        {
+            startupProgress?.ReportStarted(
+                StartupModule.WorkspacesAndWindowTracking,
+                "Preparando workspaces y seguimiento de ventanas");
+            workspaceManager.Refresh();
+            localApiApplicationCatalog?.Refresh("startup");
+            if (applicationCatalog is not null && !ReferenceEquals(applicationCatalog, localApiApplicationCatalog))
+            {
+                applicationCatalog.Refresh("startup");
+                logger.Info($"Catálogo de aplicaciones cargado: {applicationCatalog.GetAll().Count} entradas.");
+            }
+            startupProgress?.ReportCompleted(StartupModule.WorkspacesAndWindowTracking);
+
+            startupProgress?.ReportStarted(
+                StartupModule.DockAndStatusPanel,
+                "Inicializando dock y panel de estado");
+            minimizedWindowVisibilityService?.Start();
+            statusPanelWindow?.SetWorkspace(workspaceManager.CurrentWorkspace);
+            statusPanelWindow?.Start();
+            startupProgress?.ReportCompleted(StartupModule.DockAndStatusPanel);
+
+            startupProgress?.ReportStarted(
+                StartupModule.LayoutWindowSelectorAndHooks,
+                "Preparando layout, selector de ventanas y hooks");
+            windowSwitcherAltTabHook?.Start();
+            var monitors = new MonitorService().GetAll();
+            logger.Info($"Monitores disponibles para layout: {monitors.Count}.");
+            layoutInteractionHost?.Start();
+            startupProgress?.ReportCompleted(StartupModule.LayoutWindowSelectorAndHooks);
+
+            startupProgress?.ReportStarted(
+                StartupModule.TrayNetworkWallpaperAndLanguage,
+                "Inicializando bandeja, red, fondos e idioma");
+            RestoreWallpaperOnStartup();
+            startupProgress?.ReportCompleted(StartupModule.TrayNetworkWallpaperAndLanguage);
+
+            startupProgress?.ReportStarted(
+                StartupModule.LocalApiAndWatchers,
+                "Iniciando API local y watchers");
+            try
+            {
+                localApiServer?.Start();
+                localApiWindowMonitor?.Start();
+                localApiApplicationWatcher?.Start();
+            }
+            catch (Exception exception)
+            {
+                logger.Error("No se pudo iniciar completamente la API local; TenchyShell continuará sin esa integración.", exception);
+            }
+
+            startupProgress?.ReportCompleted(StartupModule.LocalApiAndWatchers);
+
+            startupProgress?.ReportStarted(
+                StartupModule.Hotkeys,
+                "Registrando hotkeys globales");
+            if (stopExplorerAfterHotkeys)
+            {
+                messageLoop.RegisterDeferredHotkeys();
+            }
+
+            RunPackagedActivationDiagnostics(packagedDiagnostic, diagnosticCancellation.Token);
+            if (packagedDiagnostic is not null)
+            {
+                // El límite de --exit-after-seconds sigue siendo la protección ante
+                // una llamada COM que no regrese. Cuando la matriz sí termina, no
+                // mantenemos la sesión artificialmente: permite detener una traza
+                // ETW inmediatamente después de la última activación.
+                RequestStop();
+                return;
+            }
+        }
+
+        void CompleteSession()
+        {
+            startupProgress?.ReportCompleted(StartupModule.Hotkeys);
+
+            startupProgress?.ReportStarted(
+                StartupModule.BenchmarkAndTui,
+                "Preparando benchmark y TUI");
+            logger.Info($"TenchyShell iniciado. Terminal configurado: {configuration.Terminal.Command}.");
+            benchmarkRecorder.Start();
+            StartTuiIfConfigured();
+            if (benchmarkRecorder.IsEnabled)
+            {
+                var message = $"Benchmark detallado activo. Los registros se guardan en '{benchmarkRecorder.DirectoryPath}' y pueden incluir títulos y comandos.";
+                logger.Info(message);
+                Console.WriteLine(message);
+            }
+            startupProgress?.ReportCompleted(StartupModule.BenchmarkAndTui);
+
+            startupProgress?.ReportStarted(
+                StartupModule.FinalSessionPreparation,
+                "Completando la preparación de la sesión");
+            logger.Info(stopExplorerAfterHotkeys
+                ? "Modo de prueba sin Explorer solicitado."
+                : "Modo de desarrollo con Explorer disponible.");
+            Console.WriteLine("TenchyShell iniciado. Presiona Ctrl+C para salir durante el desarrollo.");
+            Console.WriteLine($"Recuperación: {configuration.Hotkeys.Recovery} inicia explorer.exe.");
+            if (exitAfterSeconds.HasValue)
+            {
+                automaticStopTimer = new Timer(
+                    _ =>
+                    {
+                        terminationReason = "exit_after_seconds";
+                        diagnosticCancellation.Cancel();
+                        RequestStop();
+                    },
+                    null,
+                    TimeSpan.FromSeconds(exitAfterSeconds.Value),
+                    Timeout.InfiniteTimeSpan);
+                logger.Info($"Cierre automático configurado en {exitAfterSeconds.Value} segundos.");
+            }
+
+            startupProgress?.ReportCompleted(StartupModule.FinalSessionPreparation);
+            if (supervisor is not null && !supervisor.Send(new(SupervisorCommand.Activate)).Success)
+                throw new InvalidOperationException("No se pudo activar el supervisor de sesión.");
+            sessionReady = true;
+            if (showStartupHotkeyNotice && startupHotkeyNotice.CreateText() is { } notice)
+            {
+                try
+                {
+                    startupNoticeWindow = new StartupNoticeWindow(messageLoop);
+                    startupNoticeWindow.Show(notice);
+                }
+                catch (Exception exception)
+                {
+                    startupNoticeWindow?.Dispose();
+                    startupNoticeWindow = null;
+                    logger.Error("No se pudo mostrar el resumen de atajos rechazados; la sesión continúa.", exception);
+                }
+            }
+            if (suppressAutomaticExplorerRecovery)
+            {
+                Console.WriteLine($"TenchyShell benchmark ready [sessionId={sessionId}]");
+            }
+        }
+
         try
         {
             var messageLoopResult = messageLoop.Run(() =>
             {
+                startupProgress?.ReportStarted(
+                    StartupModule.ExplorerTransition,
+                    stopExplorerAfterHotkeys
+                        ? "Registrando el hotkey obligatorio de recuperación"
+                        : "Conservando Explorer en la sesión");
+                ConfigureHotkeys();
                 if (stopExplorerAfterHotkeys)
                 {
-                    // The recovery hotkey is deliberately the first session
-                    // integration. A failed cooperative shutdown must prevent
-                    // dependent modules from starting.
-                    ConfigureHotkeys();
-                    StopExplorerAfterHotkeys();
-                }
-
-                startupProgress?.ReportStarted(
-                    StartupModule.WorkspacesAndWindowTracking,
-                    "Preparando workspaces y seguimiento de ventanas");
-                workspaceManager.Refresh();
-                localApiApplicationCatalog?.Refresh("startup");
-                if (applicationCatalog is not null && !ReferenceEquals(applicationCatalog, localApiApplicationCatalog))
-                {
-                    applicationCatalog.Refresh("startup");
-                    logger.Info($"Catálogo de aplicaciones cargado: {applicationCatalog.GetAll().Count} entradas.");
-                }
-                startupProgress?.ReportCompleted(StartupModule.WorkspacesAndWindowTracking);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.DockAndStatusPanel,
-                    "Inicializando dock y panel de estado");
-                minimizedWindowVisibilityService?.Start();
-                statusPanelWindow?.SetWorkspace(workspaceManager.CurrentWorkspace);
-                statusPanelWindow?.Start();
-                startupProgress?.ReportCompleted(StartupModule.DockAndStatusPanel);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.LayoutWindowSelectorAndHooks,
-                    "Preparando layout, selector de ventanas y hooks");
-                windowSwitcherAltTabHook?.Start();
-                var monitors = new MonitorService().GetAll();
-                logger.Info($"Monitores disponibles para layout: {monitors.Count}.");
-                layoutInteractionHost?.Start();
-                startupProgress?.ReportCompleted(StartupModule.LayoutWindowSelectorAndHooks);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.TrayNetworkWallpaperAndLanguage,
-                    "Inicializando bandeja, red, fondos e idioma");
-                RestoreWallpaperOnStartup();
-                startupProgress?.ReportCompleted(StartupModule.TrayNetworkWallpaperAndLanguage);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.LocalApiAndWatchers,
-                    "Iniciando API local y watchers");
-                try
-                {
-                    localApiServer?.Start();
-                    localApiWindowMonitor?.Start();
-                    localApiApplicationWatcher?.Start();
-                }
-                catch (Exception exception)
-                {
-                    logger.Error("No se pudo iniciar completamente la API local; TenchyShell continuará sin esa integración.", exception);
-                }
-
-                startupProgress?.ReportCompleted(StartupModule.LocalApiAndWatchers);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.Hotkeys,
-                    "Registrando hotkeys globales");
-                if (!stopExplorerAfterHotkeys)
-                {
-                    ConfigureHotkeys();
-                }
-
-                RunPackagedActivationDiagnostics(packagedDiagnostic, diagnosticCancellation.Token);
-                if (packagedDiagnostic is not null)
-                {
-                    // El límite de --exit-after-seconds sigue siendo la protección ante
-                    // una llamada COM que no regrese. Cuando la matriz sí termina, no
-                    // mantenemos la sesión artificialmente: permite detener una traza
-                    // ETW inmediatamente después de la última activación.
-                    messageLoop.Stop();
+                    explorerTransitionInProgress = true;
                     return;
                 }
 
+                startupProgress?.ReportCompleted(StartupModule.ExplorerTransition);
             }, () =>
             {
-                startupProgress?.ReportCompleted(StartupModule.Hotkeys);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.BenchmarkNotificationsAndTui,
-                    "Preparando benchmark, notificaciones y TUI");
-                logger.Info($"TenchyShell iniciado. Terminal configurado: {configuration.Terminal.Command}.");
-                benchmarkRecorder.Start();
-                StartTuiIfConfigured();
-                notificationBridgeClient?.Start();
-                if (configuration.Notifications.Enabled) NotificationBridgeLauncher.Start(logger, benchmarkRecorder);
-                if (benchmarkRecorder.IsEnabled)
+                if (supervisor is not null && !supervisor.Send(new(SupervisorCommand.BeginStartup)).Success)
+                    throw new InvalidOperationException("No se pudo preparar el supervisor de sesión.");
+                if (!stopExplorerAfterHotkeys)
                 {
-                    var message = $"Benchmark detallado activo. Los registros se guardan en '{benchmarkRecorder.DirectoryPath}' y pueden incluir títulos y comandos.";
-                    logger.Info(message);
-                    Console.WriteLine(message);
-                }
-                if (showBenchmarkTestNotification)
-                {
-                    ShowBenchmarkTestNotification();
-                }
-                startupProgress?.ReportCompleted(StartupModule.BenchmarkNotificationsAndTui);
-
-                startupProgress?.ReportStarted(
-                    StartupModule.FinalSessionPreparation,
-                    "Completando la preparación de la sesión");
-                logger.Info(stopExplorerAfterHotkeys
-                    ? "Modo de prueba sin Explorer solicitado."
-                    : "Modo de desarrollo con Explorer disponible.");
-                Console.WriteLine("TenchyShell iniciado. Presiona Ctrl+C para salir durante el desarrollo.");
-                Console.WriteLine($"Recuperación: {configuration.Hotkeys.Recovery} inicia explorer.exe.");
-                if (exitAfterSeconds.HasValue)
-                {
-                    automaticStopTimer = new Timer(
-                        _ =>
-                        {
-                            terminationReason = "exit_after_seconds";
-                            diagnosticCancellation.Cancel();
-                            messageLoop.Stop();
-                        },
-                        null,
-                        TimeSpan.FromSeconds(exitAfterSeconds.Value),
-                        Timeout.InfiniteTimeSpan);
-                    logger.Info($"Cierre automático configurado en {exitAfterSeconds.Value} segundos.");
+                    PrepareSessionModules();
+                    CompleteSession();
+                    return;
                 }
 
-                startupProgress?.ReportCompleted(StartupModule.FinalSessionPreparation);
-            });
-            return abnormalTermination ? 1 : messageLoopResult;
+                // El hotkey obligatorio ya está registrado. El trabajo de cierre
+                // llega mediante la cola de mensajes del arranque diferido.
+                explorerTransitionTask = RunExplorerTransitionAsync(() =>
+                {
+                    PrepareSessionModules();
+                    CompleteSession();
+                });
+            }, deferOptionalHotkeys: stopExplorerAfterHotkeys);
+
+            return abnormalTermination || (!sessionReady && stopExplorerAfterHotkeys) ? 1 : messageLoopResult;
         }
         catch (Exception exception)
         {
@@ -418,10 +482,23 @@ internal sealed class ShellHost : IDisposable
         finally
         {
             automaticStopTimer?.Dispose();
+            // Si el loop falla antes de recibir el resultado, no dejar un
+            // trabajador solicitando el cierre mientras se recupera Explorer.
+            explorerTransitionCancellation.Cancel();
+            WaitForExplorerWorker(explorerTransitionTask);
+            WaitForExplorerWorker(explorerRecoveryTask);
+            if (explorerTransitionTask is not null && !sessionReady &&
+                explorerRecoveryTask is null &&
+                (!suppressAutomaticExplorerRecovery || explorerRecoveryRequested))
+            {
+                explorerRecovery.RunAsync(waitForPendingExit: true).GetAwaiter().GetResult();
+            }
             messageLoop.FatalError -= OnFatalError;
             messageLoop.HotkeyPressed -= OnHotkeyPressed;
             messageLoop.HotkeyRegistered -= OnHotkeyRegistered;
             messageLoop.HotkeyRegistrationFailed -= OnHotkeyRegistrationFailed;
+            messageLoop.HotkeyIntercepted -= OnHotkeyIntercepted;
+            messageLoop.HotkeyInterceptionFailed -= OnHotkeyInterceptionFailed;
             if (launcherWindow is not null)
             {
                 launcherWindow.ApplicationSelected -= OnApplicationSelected;
@@ -441,18 +518,16 @@ internal sealed class ShellHost : IDisposable
             Console.CancelKeyPress -= OnCancelKeyPress;
             TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
             AppDomain.CurrentDomain.UnhandledException -= OnUnhandledException;
-            StopNotificationFlow();
             if (logger is FileLogger fileLogger && fileLogger.MetricsEnabled)
             {
                 benchmarkRecorder.RecordFileLoggerMetrics(fileLogger.GetMetricsSnapshot());
             }
-            if (notificationCenterMetrics is not null)
-            {
-                benchmarkRecorder.RecordNotificationCenterMetrics(notificationCenterMetrics.Snapshot());
-            }
-            notificationWindow?.RecordMetrics();
             localApiApplicationWatcher?.Dispose();
+            screenshotController?.Dispose();
             benchmarkRecorder.EndSession(!abnormalTermination, terminationReason);
+            if (workspaceShutdownTask is { IsCompleted: false } shutdown &&
+                !shutdown.Wait(TimeSpan.FromSeconds(5)))
+                logger.Error("El message loop terminó con una restauración de ventanas pendiente.");
             Dispose();
         }
     }
@@ -463,14 +538,21 @@ internal sealed class ShellHost : IDisposable
         {
             return;
         }
+        if (supervisor is not null)
+        {
+            supervisor.SupervisorUnavailable -= OnSupervisorUnavailable;
+            supervisor.SessionResumed -= OnSessionResumed;
+            supervisor.WindowInvalidated -= ForgetSupervisedWindow;
+        }
 
         layoutInteractionHost?.Dispose();
+        screenshotController?.Dispose();
+        workspaceManager.StateChanged -= OnWorkspaceManagerChanged;
         localApiServer?.Dispose();
         localApiWindowMonitor?.Dispose();
         localApiApplicationWatcher?.Dispose();
         localApiStateProvider?.Dispose();
-        StopNotificationFlow();
-        notificationWindow?.Dispose();
+        startupNoticeWindow?.Dispose();
         benchmarkRecorder.Dispose();
         minimizedWindowVisibilityService?.Dispose();
         systemTrayService.Dispose();
@@ -479,6 +561,7 @@ internal sealed class ShellHost : IDisposable
         windowSwitcherWindow?.Dispose();
         statusPanelWindow?.Dispose();
         messageLoop.Dispose();
+        explorerTransitionCancellation.Dispose();
         launcherWindow?.Dispose();
         logger.Info($"Resumen de estabilidad de sesión: {stabilityMetrics.Snapshot()}.");
         logger.Info("TenchyShell finalizado; se liberaron hotkeys y recursos Win32.");
@@ -486,60 +569,199 @@ internal sealed class ShellHost : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private void StopNotificationFlow()
-    {
-        if (notificationFlowStopped) return;
-        notificationFlowStopped = true;
-        if (notificationBridgeClient is null) return;
-
-        notificationBridgeClient.NotificationReceived -= OnNotificationReceived;
-        notificationBridgeClient.NotificationRemoved -= notificationCenter.Remove;
-        notificationCenter.DismissRequested -= notificationBridgeClient.Dismiss;
-        notificationBridgeClient.Dispose();
-    }
-
-    private void ShowBenchmarkTestNotification()
-    {
-        var notification = new ShellNotification(
-            $"benchmark-{Guid.NewGuid():N}",
-            "TenchyShell.Benchmark",
-            "TenchyShell",
-            "Notificación de prueba",
-            "La superficie de notificaciones está activa en modo benchmark. Este texto usa varias líneas para comprobar que la tarjeta calcula su altura según el contenido completo y no oculta el final del mensaje.",
-            DateTimeOffset.Now);
-        notificationCenter.Add(notification);
-        benchmarkRecorder.Record("notification_test_shown");
-        logger.Info("Notificación local de prueba mostrada en modo benchmark.");
-    }
-
     private void OnRecoveryRequested()
     {
-        var state = explorerShellController.GetCurrentSessionState();
-        if (state.State != ExplorerShellState.Stopped)
+        explorerRecoveryRequested = true;
+        CancelSessionConfirmation();
+        if (explorerTransitionInProgress)
         {
-            var message = $"No se iniciará explorer.exe para evitar un duplicado. {state.Message}";
-            logger.Error(message);
-            benchmarkRecorder.Record("explorer_recovery_blocked", new { state = state.State.ToString(), state.Message, state.ProcessId });
-            Console.Error.WriteLine(message);
+            explorerRecoveryRequested = true;
+            explorerTransitionCancellation.Cancel();
+            CancelSupervisedTransition();
+            logger.Info("Recuperación solicitada durante el cierre de Explorer; esperando el resultado de la transición.");
+            startupProgress?.ReportProgress(StartupModule.ExplorerTransition, "Cancelando el cierre para recuperar Explorer…");
             return;
         }
 
+        StartExplorerRecovery(closeAfter: false);
+    }
+
+    private void StartExplorerRecovery(bool closeAfter)
+    {
+        closeAfterExplorerRecovery |= closeAfter;
+        if (explorerRecoveryInProgress) return;
+
+        explorerRecoveryInProgress = true;
+        explorerRecoveryTask = CompleteExplorerRecoveryAsync(closeAfter);
+    }
+
+    private async Task CompleteExplorerRecoveryAsync(bool closeAfter)
+    {
+        var recovered = await explorerRecovery.RunAsync(waitForPendingExit: closeAfter).ConfigureAwait(false);
+        if (messageLoop.TryPost(() =>
+        {
+            explorerRecoveryInProgress = false;
+            if (recovered)
+            {
+                desktopAreaPolicy.UseMonitorArea = false;
+                explorerStoppedByShell = false;
+                if (!closeAfterExplorerRecovery) explorerRecoveryRequested = false;
+            }
+            if (closeAfterExplorerRecovery) _ = BeginStop(recoverExplorer: true);
+        })) return;
+
+        logger.Error("No se pudo publicar el resultado de la recuperación en el message loop.");
+        if (recovered || !explorerStoppedByShell) _ = BeginStop(recoverExplorer: true);
+    }
+
+    private VisibilityResult SetManagedVisibility(WorkspaceWindowSnapshot snapshot, bool visible)
+    {
+        var result = SetManagedVisibilityCore(snapshot, visible);
+        return result.Origin == VisibilityOrigin.Local ? result with { Origin = VisibilityOrigin.Host } : result;
+    }
+
+    private VisibilityResult SetManagedVisibilityCore(WorkspaceWindowSnapshot snapshot, bool visible)
+    {
+        if (supervisor is not null && !supervisor.CanLaunchSessionAction) return new(VisibilityStage.SessionSuspended);
+        var identity = SupervisorPlatform.Identify(snapshot.Handle.ToInt64(), out var identityFailure);
+        if (identity is null) return identityFailure;
+        if (identity is not { } value || value.ProcessId != snapshot.ProcessId ||
+            value.ThreadId != snapshot.Metadata.ThreadId) return new(VisibilityStage.InvalidIdentity);
+        if (visible && SupervisorPlatform.Visible(value) == true)
+        {
+            supervisedHidden.TryRemove(value.Handle, out _);
+            return new(VisibilityStage.Completed);
+        }
+        {
+            if (visible && (!supervisedHidden.TryGetValue(value.Handle, out var owned) || owned != value)) return new(VisibilityStage.NotOwned);
+            try
+            {
+                // El supervisor conserva la propiedad hasta confirmar la restauración.
+                VisibilityResult result;
+                if (supervisor!.HasExited)
+                    result = visible ? SupervisorPlatform.SetVisible(value, true) : new(VisibilityStage.SupervisorUnavailable);
+                else
+                {
+                    var reply = supervisor.Send(new(SupervisorCommand.Visibility, Flag: visible, Window: value));
+                    result = DecodeVisibilityReply(reply);
+                }
+                if (result.Success)
+                {
+                    if (visible) supervisedHidden.TryRemove(value.Handle, out _);
+                    else supervisedHidden[value.Handle] = value;
+                }
+                return result;
+            }
+            catch (Exception)
+            {
+                return new(VisibilityStage.ChannelFailure);
+            }
+        }
+    }
+
+    internal static VisibilityResult DecodeVisibilityReply(SupervisorReply reply)
+    {
+        if (reply.Visibility is not { } remote || remote.Stage == VisibilityStage.Unknown ||
+            !Enum.IsDefined(remote.Stage) || reply.Success != remote.Success)
+            return new(VisibilityStage.ChannelFailure, Origin: VisibilityOrigin.Host);
+        return remote with { Origin = VisibilityOrigin.Supervisor };
+    }
+
+    private void ForgetSupervisedWindow(long handle)
+    {
+        supervisedHidden.TryRemove(handle, out _);
+    }
+
+    private bool IsSupervisedVisibilityOwned(WorkspaceWindowSnapshot snapshot) =>
+        !(supervisor!.HasExited && supervisor.RecoveryCompleted) &&
+        supervisedHidden.TryGetValue(snapshot.Handle.ToInt64(), out var owned) &&
+        owned.ProcessId == snapshot.ProcessId && owned.ThreadId == snapshot.Metadata.ThreadId &&
+        SupervisorPlatform.Identify(owned.Handle) == owned;
+
+    private bool RestoreExplorerCore(bool waitForPendingExit)
+    {
+        if (supervisor is not null && !supervisor.CanLaunchSessionAction) return false;
+        if (supervisor is not null && supervisor.HasExited && supervisor.RecoveryCompleted &&
+            !explorerRecoveryRequested) return true;
+        if (supervisor is not null && !supervisor.HasExited)
+        {
+            try { return supervisor.Send(new(SupervisorCommand.RecoverExplorer, Flag: explorerRecoveryRequested)).Success; }
+            catch (Exception exception) { logger.Error("Falló la recuperación supervisada de Explorer.", exception); return false; }
+        }
+        if (supervisor is not null && !explorerStoppedByShell && !explorerRecoveryRequested)
+        {
+            logger.Info("No hay una solicitud de salida de Explorer confirmada por el host.");
+            return true;
+        }
         try
         {
-            using var process = Process.Start(new ProcessStartInfo
+            var stabilization = TimeSpan.FromSeconds(2);
+            var stopwatch = Stopwatch.StartNew();
+            var stableSince = TimeSpan.Zero;
+            ExplorerShellExitResult? lastState = null;
+            var launchRequested = false;
+            var supervisorFailed = supervisor is not null && supervisor.HasExited && !supervisor.RecoveryCompleted;
+            while (stopwatch.Elapsed < TimeSpan.FromSeconds(supervisorFailed ? 16 : waitForPendingExit ? 12 : 8))
             {
-                FileName = "explorer.exe",
-                UseShellExecute = true
-            });
-            desktopAreaPolicy.UseMonitorArea = false;
-            logger.Info($"Se inició explorer.exe mediante el hotkey de recuperación (PID: {process?.Id.ToString() ?? "desconocido"}).");
-            benchmarkRecorder.Record("explorer_recovery_started", new { pid = process?.Id });
+                var state = explorerShellController.GetCurrentSessionState();
+                if (lastState?.State != state.State || lastState?.ProcessId != state.ProcessId)
+                    stableSince = stopwatch.Elapsed;
+
+                lastState = state;
+                if (state.State == ExplorerShellState.Running &&
+                    stopwatch.Elapsed - stableSince >= (supervisorFailed ? TimeSpan.FromSeconds(8) : stabilization) &&
+                    (!waitForPendingExit || launchRequested || stopwatch.Elapsed >= TimeSpan.FromSeconds(8)))
+                {
+                    logger.Info($"Explorer disponible tras la recuperación (PID: {state.ProcessId}); escritorio y bandeja verificados.");
+                    benchmarkRecorder.Record("explorer_recovery_verified", new { state.ProcessId });
+                    return true;
+                }
+
+                // Una solicitud cooperativa ya encolada puede terminar
+                // después de cancelar la espera. Verificar ausencia estable
+                // antes de crear un proceso nuevo.
+                if (state.State == ExplorerShellState.Stopped &&
+                    stopwatch.Elapsed - stableSince >= (supervisorFailed ? TimeSpan.FromSeconds(8) : stabilization) &&
+                    !launchRequested)
+                {
+                    if (supervisor is not null && !supervisor.CanLaunchSessionAction) return false;
+                    using var process = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                        UseShellExecute = false
+                    });
+                    launchRequested = true;
+                    logger.Info($"Se inició explorer.exe para recuperar la sesión (PID: {process?.Id.ToString() ?? "desconocido"}).");
+                    benchmarkRecorder.Record("explorer_recovery_started", new { pid = process?.Id });
+                }
+
+                Thread.Sleep(100);
+            }
+
+            var message = $"No se pudo verificar la recuperación de Explorer. {lastState?.Message} Abre el Administrador de tareas con Ctrl+Shift+Esc.";
+            logger.Error(message);
+            benchmarkRecorder.Record("explorer_recovery_blocked", new { state = lastState?.State.ToString(), message, pid = lastState?.ProcessId });
+            Console.Error.WriteLine(message);
+            return false;
         }
         catch (Exception exception)
         {
-            logger.Error("No se pudo iniciar explorer.exe mediante el hotkey de recuperación.", exception);
+            logger.Error("No se pudo recuperar explorer.exe.", exception);
             benchmarkRecorder.Record("explorer_recovery_failed", new { exception.Message });
-            Console.Error.WriteLine($"No se pudo iniciar explorer.exe: {exception.Message}");
+            Console.Error.WriteLine($"No se pudo recuperar explorer.exe: {exception.Message}. Abre el Administrador de tareas con Ctrl+Shift+Esc.");
+            return false;
+        }
+    }
+
+    private void WaitForExplorerWorker(Task? worker)
+    {
+        try
+        {
+            worker?.GetAwaiter().GetResult();
+        }
+        catch (Exception exception)
+        {
+            logger.Error("Error al esperar el trabajo pendiente de transición o recuperación de Explorer.", exception);
         }
     }
 
@@ -601,21 +823,109 @@ internal sealed class ShellHost : IDisposable
         });
     }
 
-    private void StopExplorerAfterHotkeys()
+    private Task RunExplorerTransitionAsync(Action continueStartup)
     {
-        logger.Info("El modo sin Explorer solicitará la salida cooperativa del shell tras registrar el hotkey de recuperación.");
-        var result = explorerShellController.TryExitCurrentSession();
-        if (!result.CanContinueWithoutExplorer || result.State != ExplorerShellState.Stopped)
+        return Task.Run(() =>
         {
-            var message = $"No se puede iniciar TenchyShell sin Explorer: {result.Message}";
-            logger.Error(message);
-            Console.Error.WriteLine(message);
-            throw new InvalidOperationException(result.Message);
+            ExplorerShellExitResult? result = null;
+            Exception? failure = null;
+            try
+            {
+                logger.Info("El modo sin Explorer solicitará la salida cooperativa tras registrar el hotkey de recuperación.");
+                if (supervisor is not null)
+                {
+                    var reply = supervisor.Send(new(SupervisorCommand.ExitExplorer, Flag: allowForcedExplorerTermination));
+                    var observed = explorerShellController.GetCurrentSessionState();
+                    result = observed with { Succeeded = reply.Success, Message = reply.Error ?? observed.Message, ShellExitRequested = reply.Requested };
+                }
+                else result = explorerShellController.TryExitCurrentSession(
+                    allowForcedExplorerTermination,
+                    explorerTransitionCancellation.Token,
+                    message =>
+                    {
+                        logger.Info(message);
+                        messageLoop.TryPost(() =>
+                        {
+                            if (explorerTransitionInProgress && !explorerTransitionCancellation.IsCancellationRequested)
+                                startupProgress?.ReportProgress(StartupModule.ExplorerTransition, message);
+                        });
+                    });
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+
+            if (!messageLoop.TryPost(() => FinishExplorerTransition(result, failure, continueStartup)))
+            {
+                logger.Error("No se pudo publicar el resultado del cierre de Explorer en el message loop.");
+                RequestStop();
+            }
+        });
+    }
+
+    private void FinishExplorerTransition(ExplorerShellExitResult? result, Exception? failure, Action continueStartup)
+    {
+        explorerTransitionInProgress = false;
+        // La confirmación obtenida en el trabajador puede preceder al envío
+        // del resultado al loop. Comprobar de nuevo antes de iniciar módulos.
+        if (result?.CanContinueWithoutExplorer == true && !explorerTransitionCancellation.IsCancellationRequested)
+        {
+            try
+            {
+                var currentState = explorerShellController.GetCurrentSessionState();
+                if (!currentState.CanContinueWithoutExplorer)
+                    result = currentState with
+                    {
+                        Succeeded = false,
+                        Message = $"Explorer cambió de estado antes de completar el arranque. {currentState.Message}",
+                        WasForced = result.WasForced
+                    };
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
         }
 
-        logger.Info(result.Message);
-        stabilityMetrics.RecordExplorerTransition();
-        desktopAreaPolicy.UseMonitorArea = true;
+        var cancelled = explorerTransitionCancellation.IsCancellationRequested;
+        if (result is not null)
+        {
+            if (result.WasForced)
+                logger.Info("La transición de Explorer incluyó una solicitud de terminación forzada.");
+            benchmarkRecorder.Record("explorer_transition_completed", new
+            {
+                state = result.State.ToString(),
+                result.ProcessId,
+                result.WasForced,
+                result.Succeeded,
+                cancelled
+            });
+        }
+        if (!cancelled && failure is null && result?.CanContinueWithoutExplorer == true)
+        {
+            logger.Info(result.Message);
+            explorerStoppedByShell = result.ShellExitRequested;
+            stabilityMetrics.RecordExplorerTransition();
+            desktopAreaPolicy.UseMonitorArea = true;
+            startupProgress?.ReportCompleted(StartupModule.ExplorerTransition);
+            continueStartup();
+            return;
+        }
+
+        abnormalTermination = true;
+        terminationReason = cancelled
+            ? explorerRecoveryRequested ? "explorer_recovery_requested" : "ctrl_c"
+            : "explorer_transition_failed";
+        var message = $"No se puede iniciar TenchyShell sin Explorer: {(cancelled ? "transición cancelada. " : string.Empty)}{failure?.Message ?? result?.Message}";
+        if (failure is null) logger.Error(message);
+        else logger.Error(message, failure);
+        Console.Error.WriteLine(message);
+        startupProgress?.ReportError(StartupModule.ExplorerTransition, message, failure);
+        if (!suppressAutomaticExplorerRecovery || explorerRecoveryRequested)
+            StartExplorerRecovery(closeAfter: true);
+        else
+            RequestStop();
     }
 
     private void RunPackagedActivationDiagnostics(
@@ -701,7 +1011,8 @@ internal sealed class ShellHost : IDisposable
 
     private void ConfigureHotkeys()
     {
-        ConfigureHotkey(RecoveryHotkeyId, "recuperación", configuration.Hotkeys.Recovery, required: true);
+        if (supervisor is null)
+            ConfigureHotkey(RecoveryHotkeyId, "recuperación", configuration.Hotkeys.Recovery, required: true);
         ConfigureHotkey(TerminalHotkeyId, "terminal", configuration.Hotkeys.Terminal);
         ConfigureHotkey(FilesHotkeyId, "archivos", configuration.Hotkeys.Files);
         ConfigureHotkey(BrowserHotkeyId, "navegador", configuration.Hotkeys.Browser);
@@ -771,6 +1082,25 @@ internal sealed class ShellHost : IDisposable
                     configuration.LayoutHotkeys.Zones[zone - 1]);
             }
         }
+
+        if (configuration.Screenshots.Enabled)
+        {
+            ConfigureScreenshotHotkey(RegionScreenshotHotkeyId, "captura de región", configuration.Screenshots.RegionHotkey);
+            ConfigureScreenshotHotkey(FullScreenshotHotkeyId, "captura de escritorio", configuration.Screenshots.FullHotkey);
+        }
+    }
+
+    private void ConfigureScreenshotHotkey(int id, string name, string value)
+    {
+        if (configuration.WindowSwitcher.Enabled && IsAltTabHotkey(configuration.WindowSwitcher.Hotkey) && IsAltTabHotkey(value))
+        {
+            var message = $"El hotkey opcional de {name} ('{value}') coincide con el selector de ventanas.";
+            logger.Error(message);
+            Console.Error.WriteLine(message);
+            startupHotkeyNotice.Add(id, name, value, "Coincide con el selector de ventanas");
+            return;
+        }
+        ConfigureOptionalHotkey(id, name, value);
     }
 
     private void ConfigureHotkey(int id, string actionName, string configuredValue, bool required = false)
@@ -782,10 +1112,26 @@ internal sealed class ShellHost : IDisposable
 
         try
         {
-            messageLoop.ConfigureHotkey(id, combination, required);
+            if (id != RecoveryHotkeyId &&
+                HotkeyParser.TryParse(configuration.Hotkeys.Recovery, out var recovery, out _) &&
+                combination == recovery)
+                throw new InvalidOperationException("Coincide con el hotkey obligatorio de recuperación.");
+            if (configuration.WindowSwitcher.Enabled && IsAltTabHotkey(configuration.WindowSwitcher.Hotkey) &&
+                IsAltTabHotkey(configuredValue))
+                throw new InvalidOperationException("Coincide con el selector Alt+Tab.");
+            messageLoop.ConfigureHotkey(id, combination, required, configuration.Hotkeys.OverrideConflicts,
+                isLayoutZone: id is >= LayoutZoneHotkeyStart and < LayoutZoneHotkeyStart + 9);
         }
         catch (InvalidOperationException exception)
         {
+            if (!required)
+            {
+                var message = $"Conflicto interno del hotkey de {actionName} ('{configuredValue}'): {exception.Message}";
+                logger.Error(message);
+                Console.Error.WriteLine(message);
+                startupHotkeyNotice.Add(id, actionName, configuredValue, "Conflicto interno");
+                return;
+            }
             throw new InvalidOperationException(
                 $"El hotkey de {actionName} ('{configuredValue}') entra en conflicto con otra acción configurada.",
                 exception);
@@ -803,6 +1149,7 @@ internal sealed class ShellHost : IDisposable
             var message = $"No se pudo configurar el hotkey opcional de {actionName} ('{configuredValue}'): {exception.Message}";
             logger.Error(message, exception);
             Console.Error.WriteLine(message);
+            startupHotkeyNotice.Add(id, actionName, configuredValue, "Conflicto en la configuración");
         }
     }
 
@@ -824,7 +1171,7 @@ internal sealed class ShellHost : IDisposable
                 ReportLaunchFailure("terminal", actions.LaunchTerminal());
                 break;
             case FilesHotkeyId:
-                ReportLaunchFailure("Yazi", actions.LaunchFiles());
+                ReportLaunchFailure("administrador de archivos", actions.LaunchFiles());
                 break;
             case BrowserHotkeyId:
                 ReportLaunchFailure("navegador", actions.LaunchBrowser());
@@ -839,31 +1186,31 @@ internal sealed class ShellHost : IDisposable
                 MoveForegroundToWorkspace(id - WorkspaceMoveHotkeyStart + 1);
                 break;
             case WindowMoveLeftHotkeyId:
-                ReportWindowOperation(windowService.MoveActiveWindow(-40, 0));
+                RunForegroundWindowOperation(() => windowService.MoveActiveWindow(-40, 0));
                 break;
             case WindowMoveRightHotkeyId:
-                ReportWindowOperation(windowService.MoveActiveWindow(40, 0));
+                RunForegroundWindowOperation(() => windowService.MoveActiveWindow(40, 0));
                 break;
             case WindowMoveUpHotkeyId:
-                ReportWindowOperation(windowService.MoveActiveWindow(0, -40));
+                RunForegroundWindowOperation(() => windowService.MoveActiveWindow(0, -40));
                 break;
             case WindowMoveDownHotkeyId:
-                ReportWindowOperation(windowService.MoveActiveWindow(0, 40));
+                RunForegroundWindowOperation(() => windowService.MoveActiveWindow(0, 40));
                 break;
             case WindowResizeGrowHotkeyId:
-                ReportWindowOperation(windowService.ResizeActiveWindow(80, 50));
+                RunForegroundWindowOperation(() => windowService.ResizeActiveWindow(80, 50));
                 break;
             case WindowResizeShrinkHotkeyId:
-                ReportWindowOperation(windowService.ResizeActiveWindow(-80, -50));
+                RunForegroundWindowOperation(() => windowService.ResizeActiveWindow(-80, -50));
                 break;
             case WindowMaximizeHotkeyId:
-                ReportWindowOperation(windowService.MaximizeActiveWindow());
+                RunForegroundWindowOperation(windowService.MaximizeActiveWindow);
                 break;
             case WindowRestoreHotkeyId:
-                ReportWindowOperation(windowService.RestoreActiveWindow());
+                RunForegroundWindowOperation(windowService.RestoreActiveWindow);
                 break;
             case WindowFocusHotkeyId:
-                FocusActiveWindowWithBenchmark();
+                RunForegroundWindowOperation(FocusActiveWindowWithBenchmark);
                 break;
             case StatusPanelHotkeyId when optionalComponents.DockEnabled:
                 statusPanelWindow?.ToggleByHotkey();
@@ -883,13 +1230,28 @@ internal sealed class ShellHost : IDisposable
             case InputLanguageHotkeyId when configuration.InputLanguage.Enabled:
                 OpenInputLanguageSelector();
                 break;
+            case RegionScreenshotHotkeyId when configuration.Screenshots.Enabled:
+            case FullScreenshotHotkeyId when configuration.Screenshots.Enabled:
+                try
+                {
+                    screenshotController ??= new ScreenshotController(configuration.Screenshots.Directory, ReportScreenshot, benchmarkRecorder)
+                    {
+                        ClipboardOwner = messageLoop.WindowHandle
+                    };
+                    screenshotController.Start(id == RegionScreenshotHotkeyId);
+                }
+                catch (Exception exception)
+                {
+                    ReportScreenshot($"initialization:{exception.HResult}");
+                }
+                break;
             case >= LayoutZoneHotkeyStart and < LayoutZoneHotkeyStart + 9 when configuration.Layout.Enabled:
                 PlaceActiveWindowInZone(id - LayoutZoneHotkeyStart + 1);
                 break;
         }
     }
 
-    private void FocusActiveWindowWithBenchmark()
+    private WindowOperationResult FocusActiveWindowWithBenchmark()
     {
         benchmarkRecorder.Record("focus_operation_started");
         var stopwatch = Stopwatch.StartNew();
@@ -901,12 +1263,84 @@ internal sealed class ShellHost : IDisposable
             error = result.Error,
             durationMs = stopwatch.Elapsed.TotalMilliseconds
         });
-        ReportWindowOperation(result);
+        return result;
+    }
+
+    private void RunForegroundWindowOperation(Func<WindowOperationResult> operation)
+    {
+        var handle = workspaceWindowService.GetForegroundWindow();
+        var snapshot = new WorkspaceWindowSnapshot(handle, workspaceWindowService.GetWindowMetadata(handle));
+        _ = CompleteWindowOperationAsync(() =>
+        {
+            if (workspaceWindowService.GetForegroundWindow() != handle ||
+                !workspaceWindowService.RevalidateWindowIdentity(snapshot))
+                return WindowOperationResult.Failure("La ventana activa cambió antes de ejecutar la operación.");
+            return windowService.ExecuteForCapturedWindow(handle, snapshot.ProcessId, operation);
+        });
+    }
+
+    private async Task CompleteWindowOperationAsync(Func<WindowOperationResult> operation)
+    {
+        var pending = workspaceManager.RunWindowOperationAsync(operation);
+        if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != pending)
+            logger.Error("Una operación de ventana sigue pendiente en Windows; se rechazarán operaciones adicionales.");
+        var result = await pending.ConfigureAwait(false);
+        if (!messageLoop.TryPost(() => ReportWindowOperation(result)))
+            logger.Error("No se pudo publicar el resultado de la operación de ventana.");
+    }
+
+    private Task<WindowOperationResult> PlaceCapturedWindowAsync(IntPtr handle, WindowRect targetRect)
+    {
+        var snapshot = new WorkspaceWindowSnapshot(handle, workspaceWindowService.GetWindowMetadata(handle));
+        return workspaceManager.RunWindowOperationAsync(() =>
+            workspaceWindowService.RevalidateWindowIdentity(snapshot)
+                ? windowService.PlaceWindow(handle, targetRect)
+                : WindowOperationResult.Failure("La ventana cambió antes de colocarla en la zona."));
     }
 
     private void OnHotkeyRegistered(int id)
     {
-        logger.Info($"Hotkey registrado: {id}.");
+        logger.Info($"Hotkey registrado mediante RegisterHotKey: {id}.");
+    }
+
+    private void OnHotkeyIntercepted(int id)
+    {
+        var (actionName, configuredValue) = GetHotkeyDescription(id);
+        logger.Info($"Hotkey de {actionName} ('{configuredValue}') interceptado mediante WH_KEYBOARD_LL.");
+    }
+
+    private void OnHotkeyInterceptionFailed(int id, int errorCode)
+    {
+        var (actionName, configuredValue) = GetHotkeyDescription(id);
+        var message = $"No se pudo instalar la interceptación del hotkey de {actionName} ('{configuredValue}'). Código Win32: {errorCode}.";
+        logger.Error(message);
+        Console.Error.WriteLine(message);
+        startupHotkeyNotice.Add(id, actionName, configuredValue, $"Interceptación fallida. Código Win32 {errorCode}");
+    }
+
+    private void ReportScreenshot(string result)
+    {
+        var parts = result.Split(':', 2);
+        var description = parts[0] switch
+        {
+            "clipboard_ok" => "Imagen copiada al portapapeles",
+            "png_ok" => "PNG guardado",
+            "png_cancelled" => "Escritura de PNG cancelada",
+            "clipboard_allocate" or "clipboard_lock" or "clipboard_error" => "No se pudo preparar el portapapeles",
+            "clipboard_open" => "No se pudo abrir el portapapeles",
+            "clipboard_empty" => "No se pudo vaciar el portapapeles",
+            "clipboard_set_may_be_empty" => "No se pudo copiar la imagen y el portapapeles puede estar vacío",
+            "png_local_volume" => "La carpeta de capturas debe estar en una unidad local disponible",
+            _ => $"Falló la etapa {parts[0]}"
+        };
+        var message = parts.Length == 2 ? $"Captura. {description}. Código {parts[1]}." : $"Captura. {description}.";
+        if (result is "clipboard_ok" or "png_ok" or "png_cancelled")
+        {
+            logger.Info(message);
+            return;
+        }
+        logger.Error(message);
+        Console.Error.WriteLine(message);
     }
 
     private void OnHotkeyRegistrationFailed(int id, int errorCode)
@@ -915,6 +1349,7 @@ internal sealed class ShellHost : IDisposable
         var message = $"No se pudo registrar el hotkey de {actionName} ('{configuredValue}'). Código Win32: {errorCode}.";
         logger.Error(message);
         Console.Error.WriteLine(message);
+        startupHotkeyNotice.Add(id, actionName, configuredValue, $"Código Win32 {errorCode}");
     }
 
     private (string ActionName, string ConfiguredValue) GetHotkeyDescription(int id) => id switch
@@ -923,6 +1358,9 @@ internal sealed class ShellHost : IDisposable
         WindowSwitcherHotkeyId => ("selector de ventanas", configuration.WindowSwitcher.Hotkey),
         SystemTrayHotkeyId => ("bandeja del sistema", configuration.SystemTray.Hotkey),
         InputLanguageHotkeyId => ("selector de idioma", configuration.InputLanguage.Hotkey),
+        RegionScreenshotHotkeyId => ("captura de región", configuration.Screenshots.RegionHotkey),
+        FullScreenshotHotkeyId => ("captura de escritorio", configuration.Screenshots.FullHotkey),
+        RecoveryHotkeyId => ("recuperación", configuration.Hotkeys.Recovery),
         StatusPanelHotkeyId => ("panel informativo", configuration.StatusPanel.Hotkey),
         TerminalHotkeyId => ("terminal", configuration.Hotkeys.Terminal),
         FilesHotkeyId => ("archivos", configuration.Hotkeys.Files),
@@ -950,11 +1388,32 @@ internal sealed class ShellHost : IDisposable
     };
 
     private static bool IsAltTabHotkey(string hotkey) =>
-        string.Equals(hotkey.Trim(), "Alt+Tab", StringComparison.OrdinalIgnoreCase);
+        HotkeyParser.TryParse(hotkey, out var parsed, out _) &&
+        HotkeyParser.TryParse("Alt+Tab", out var altTab, out _) && parsed == altTab;
 
     private void SwitchWorkspace(int workspace)
     {
-        var result = workspaceManager.SwitchTo(workspace);
+        _ = CompleteWorkspaceSwitchAsync(workspace);
+    }
+
+    private void OnWorkspaceManagerChanged(object? sender, EventArgs args)
+    {
+        if (!messageLoop.TryPost(() => minimizedWindowVisibilityService?.Synchronize()))
+            logger.Error("No se pudo publicar la sincronización de ventanas minimizadas.");
+    }
+
+    private async Task CompleteWorkspaceSwitchAsync(int workspace)
+    {
+        var pending = workspaceManager.SwitchToAsync(workspace);
+        if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != pending)
+            logger.Error("El cambio de workspace sigue pendiente en Windows; se rechazarán operaciones adicionales.");
+        var result = await pending.ConfigureAwait(false);
+        if (!messageLoop.TryPost(() => CompleteWorkspaceSwitch(workspace, result)))
+            logger.Error("No se pudo publicar el resultado del cambio de workspace.");
+    }
+
+    private void CompleteWorkspaceSwitch(int workspace, WorkspaceOperationResult result)
+    {
         if (result.Succeeded)
         {
             statusPanelWindow?.AnnounceWorkspace(workspace);
@@ -970,7 +1429,21 @@ internal sealed class ShellHost : IDisposable
 
     private void MoveForegroundToWorkspace(int workspace)
     {
-        var result = workspaceManager.MoveForegroundTo(workspace);
+        _ = CompleteWorkspaceMoveAsync(workspace);
+    }
+
+    private async Task CompleteWorkspaceMoveAsync(int workspace)
+    {
+        var pending = workspaceManager.MoveForegroundToAsync(workspace);
+        if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != pending)
+            logger.Error("El movimiento de ventana sigue pendiente en Windows; se rechazarán operaciones adicionales.");
+        var result = await pending.ConfigureAwait(false);
+        if (!messageLoop.TryPost(() => CompleteWorkspaceMove(workspace, result)))
+            logger.Error("No se pudo publicar el resultado del movimiento de ventana.");
+    }
+
+    private void CompleteWorkspaceMove(int workspace, WorkspaceOperationResult result)
+    {
         if (result.Succeeded)
         {
             minimizedWindowVisibilityService?.Synchronize();
@@ -1000,7 +1473,7 @@ internal sealed class ShellHost : IDisposable
         }
 
         var targetRect = LayoutZoneCalculator.ToWindowRect(zone, desktopAreaPolicy.GetArea(monitor));
-        ReportWindowOperation(windowService.PlaceActiveWindow(targetRect));
+        RunForegroundWindowOperation(() => windowService.PlaceActiveWindow(targetRect));
     }
 
     private void OpenSystemTray()
@@ -1030,12 +1503,14 @@ internal sealed class ShellHost : IDisposable
     private void OnDockItemRequested(string action)
     {
         logger.Info($"Acción del dock solicitada: {action}.");
+        if (!IsSessionConfirmationAction(action))
+            CancelSessionConfirmation();
         if (!action.Equals("network", StringComparison.OrdinalIgnoreCase))
             systemTrayService.Close();
         switch (action.Trim().ToLowerInvariant())
         {
             case "terminal": ReportLaunchFailure("terminal", actions.LaunchTerminal()); break;
-            case "files": ReportLaunchFailure("Yazi", actions.LaunchFiles()); break;
+            case "files": ReportLaunchFailure("administrador de archivos", actions.LaunchFiles()); break;
             case "browser": ReportLaunchFailure("navegador", actions.LaunchBrowser()); break;
             case "launcher": ReportLaunchFailure("launcher", actions.LaunchLauncher()); break;
             case "input-language": OpenInputLanguageSelector(); break;
@@ -1054,8 +1529,31 @@ internal sealed class ShellHost : IDisposable
             case "logout": RequestSessionAction(SessionAction.Logout); break;
             case "shutdown": RequestSessionAction(SessionAction.Shutdown); break;
             case "restart": RequestSessionAction(SessionAction.Restart); break;
+            case "exit-shell": RequestSessionAction(SessionAction.ExitShell); break;
             case "recovery": OnRecoveryRequested(); break;
             default: logger.Error($"Acción del dock no reconocida: {action}."); break;
+        }
+    }
+
+    internal static bool IsSessionConfirmationAction(string action) =>
+        action.Trim().ToLowerInvariant() is "logout" or "shutdown" or "restart" or "exit-shell";
+
+    private bool ExecuteSessionAction(SessionAction action)
+    {
+        try
+        {
+            if (supervisor is not null && !supervisor.Send(new(SupervisorCommand.SessionIntent, Flag: true)).Success)
+                return false;
+            if (supervisor is not null && !supervisor.CanLaunchSessionAction) return false;
+            var result = sessionActions.Execute(action, confirmed: true);
+            if (!result.Succeeded && supervisor is not null)
+                supervisor.Send(new(SupervisorCommand.SessionIntent, Flag: false));
+            return result.Succeeded;
+        }
+        catch (Exception exception)
+        {
+            logger.Error("No se pudo coordinar la acción de sesión.", exception);
+            return false;
         }
     }
 
@@ -1066,10 +1564,13 @@ internal sealed class ShellHost : IDisposable
         {
             statusPanelWindow?.SetSessionConfirmation(SessionConfirmationStatus.Executing, action);
             logger.Info($"Ejecutando acción de sesión confirmada: {action}.");
-            _ = sessionConfirmation.ConfirmAsync(sessionActions).ContinueWith(task =>
+            _ = sessionConfirmation.ConfirmAsync(confirmedAction => confirmedAction == SessionAction.ExitShell
+                ? BeginStop(recoverExplorer: true)
+                : Task.FromResult(ExecuteSessionAction(confirmedAction))).ContinueWith(task =>
             {
                 if (!task.Result) logger.Error($"La acción de sesión no pudo ejecutarse: {action}.");
-                statusPanelWindow?.SetSessionConfirmation(sessionConfirmation.Status, sessionConfirmation.PendingAction);
+                if (action != SessionAction.ExitShell || !task.Result)
+                    statusPanelWindow?.SetSessionConfirmation(sessionConfirmation.Status, sessionConfirmation.PendingAction);
             }, TaskScheduler.Default);
             return;
         }
@@ -1100,19 +1601,14 @@ internal sealed class ShellHost : IDisposable
         statusPanelWindow?.SetMenuActive("system-tray", isVisible);
     }
 
-    private void OnNotificationReceived(NotificationBridgeReceivedEventArgs received)
-    {
-        notificationCenter.Add(received.Notification, showPopup: !received.Historical);
-        benchmarkRecorder.Record("notification_received", new
-        {
-            received.Notification.AppId,
-            hasIcon = received.Notification.IconPng is { Length: > 0 },
-            received.Historical
-        });
-    }
-
     private void OnPackagedApplicationActivationFailed(object? sender, PackagedApplicationActivationFailedEventArgs args)
     {
+        if (!messageLoop.IsOnMessageLoopThread)
+        {
+            if (!messageLoop.TryPost(() => OnPackagedApplicationActivationFailed(sender, args)))
+                logger.Error("No se pudo publicar el fallo de activación empaquetada.");
+            return;
+        }
         var result = args.Result;
         var detail = $"Falló la activación MSIX/UWP de '{args.Application.DisplayName}': " +
                      $"AUMID='{args.Application.AppUserModelId}', etapa={result.Stage}, " +
@@ -1120,16 +1616,7 @@ internal sealed class ShellHost : IDisposable
         logger.Error(detail);
         Console.Error.WriteLine(detail);
 
-        var body = result.TimedOut
-            ? "La solicitud no respondió en cinco segundos. Puede depender de componentes de sesión y Windows podría completarla después."
-            : $"Windows devolvió {result.HResultHex}.";
-        notificationCenter.Add(new ShellNotification(
-            $"packaged-activation-{Guid.NewGuid():N}",
-            "TenchyShell.PackagedActivation",
-            "TenchyShell",
-            $"No se pudo abrir {args.Application.DisplayName}",
-            body,
-            DateTimeOffset.UtcNow));
+        StartupNoticeWindow.ShowError("No se pudo abrir " + args.Application.DisplayName, detail);
     }
 
     private void OpenInputLanguageSelector()
@@ -1161,6 +1648,22 @@ internal sealed class ShellHost : IDisposable
         }
 
         benchmarkRecorder.Record("application_requested", new { application.DisplayName, application.Target, application.Arguments });
+        if (application.ActivationKind == ApplicationActivationKind.ShellApplication &&
+            !string.IsNullOrWhiteSpace(application.AppUserModelId))
+        {
+            if (Interlocked.CompareExchange(ref packagedLaunchInProgress, 1, 0) != 0)
+            {
+                Console.Error.WriteLine("Ya hay una activación empaquetada en curso.");
+                return;
+            }
+            _ = Task.Run(() =>
+            {
+                try { applicationLauncher.Launch(application); }
+                catch (Exception exception) { logger.Error("Falló la activación empaquetada.", exception); }
+                finally { Volatile.Write(ref packagedLaunchInProgress, 0); }
+            });
+            return;
+        }
         var result = applicationLauncher.Launch(application);
 
         if (!result.Succeeded)
@@ -1234,7 +1737,7 @@ internal sealed class ShellHost : IDisposable
         benchmarkRecorder.Record("fatal_error", new { exception.Message, exception.StackTrace });
         logger.Error("Error no controlado en TenchyShell.", exception);
         Console.Error.WriteLine($"Error no controlado: {exception.Message}");
-        messageLoop.Stop();
+        RequestStop();
     }
 
     private void OnUnhandledException(object sender, UnhandledExceptionEventArgs args)
@@ -1267,7 +1770,257 @@ internal sealed class ShellHost : IDisposable
         args.Cancel = true;
         logger.Info("Cierre solicitado mediante Ctrl+C.");
         terminationReason = "ctrl_c";
-        messageLoop.Stop();
+        explorerTransitionCancellation.Cancel();
+        CancelSupervisedTransition();
+        if (!messageLoop.TryPost(() =>
+        {
+            if (explorerTransitionInProgress) return;
+            if (explorerRecoveryInProgress)
+            {
+                closeAfterExplorerRecovery = true;
+                return;
+            }
+            _ = BeginStop(recoverExplorer: true);
+        }))
+        {
+            _ = BeginStop(recoverExplorer: true);
+        }
+    }
+
+    private void CancelSupervisedTransition()
+    {
+        if (supervisor is null || !explorerTransitionInProgress) return;
+        _ = Task.Run(() =>
+        {
+            try { supervisor.Send(new(SupervisorCommand.CancelTransition)); }
+            catch (Exception exception) { logger.Error("No se pudo cancelar la transición supervisada.", exception); }
+        });
+    }
+
+    private void RequestStop() => _ = BeginStop(recoverExplorer: false);
+
+    private void OnSupervisorUnavailable()
+    {
+        logger.Error("El supervisor terminó. Se solicita el cierre ordenado del host.");
+        if (Interlocked.Exchange(ref supervisorExitRetryScheduled, 1) == 0)
+            _ = Task.Run(async () =>
+            {
+                Task<bool>? pending;
+                lock (workspaceShutdownGate) pending = workspaceShutdownTask;
+                try { await RetryStopAfterSupervisorExitAsync(pending, () => BeginStop(recoverExplorer: true)).ConfigureAwait(false); }
+                catch (Exception exception) { logger.Error("No se pudo cerrar tras la salida del supervisor.", exception); }
+            });
+    }
+
+    internal static async Task<bool> RetryStopAfterSupervisorExitAsync(Task<bool>? pending, Func<Task<bool>> retry)
+    {
+        if (pending is not null && await pending.ConfigureAwait(false)) return true;
+        return await retry().ConfigureAwait(false);
+    }
+
+    private void OnSessionResumed()
+    {
+        deferredStop.Resume();
+        ScheduleSessionStopRetry();
+    }
+
+    private void ScheduleSessionStopRetry()
+    {
+        if (!deferredStop.TrySchedule(out var signal)) return;
+        _ = Task.Run(async () =>
+        {
+            var completed = false;
+            try
+            {
+                // Esperar el cierre anterior evita perder la reanudación si llegó
+                // mientras se restauraban los workspaces.
+                Task<bool>? pending;
+                lock (workspaceShutdownGate) pending = workspaceShutdownTask;
+                if (pending is not null) await pending.ConfigureAwait(false);
+                completed = await RetryDeferredStopAsync(
+                    () => deferredStop.Pending,
+                    () =>
+                    {
+                        var observed = deferredStop.SignalVersion;
+                        if (supervisor is null || supervisor.CanLaunchSessionAction) return true;
+                        deferredStop.Defer(true, observed);
+                        if (supervisor.CanLaunchSessionAction) OnSessionResumed();
+                        return false;
+                    },
+                    () =>
+                    {
+                        // Solo una nueva suspensión puede renovar la intención.
+                        deferredStop.Clear();
+                        return BeginStop(recoverExplorer: true);
+                    },
+                    () => Task.Delay(150),
+                    () => deferredStop.Waiting).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                deferredStop.Clear();
+                logger.Error("Falló el reintento del cierre tras reanudar la sesión.", exception);
+            }
+            finally
+            {
+                // La señal y la limpieza se deciden juntas para no perder una reanudación.
+                if (deferredStop.FinishSchedule(signal, completed)) ScheduleSessionStopRetry();
+            }
+        });
+    }
+
+    internal static async Task<bool> RetryDeferredStopAsync(Func<bool> pending, Func<bool> canResume,
+        Func<Task<bool>> stop, Func<Task> delay, Func<bool>? waitForSignal = null)
+    {
+        for (var attempt = 0; attempt < 3 && pending() && canResume(); attempt++)
+        {
+            if (await stop().ConfigureAwait(false)) return true;
+            if (!pending() || waitForSignal?.Invoke() == true) return false;
+            if (attempt < 2) await delay().ConfigureAwait(false);
+        }
+        return false;
+    }
+
+    private sealed class SessionExitDeferredException(bool waitForSignal, long signal) : Exception
+    {
+        public bool WaitForSignal { get; } = waitForSignal;
+        public long Signal { get; } = signal;
+    }
+
+    private void ClearDeferredStop()
+    {
+        deferredStop.Clear();
+    }
+
+    private bool PrepareSupervisorExit()
+    {
+        if (supervisor is null || supervisor.HasExited) return true;
+        try
+        {
+            var signal = deferredStop.SignalVersion;
+            var reply = supervisor.Send(new(SupervisorCommand.PrepareExit));
+            if (!reply.Success && reply.Retryable) throw new SessionExitDeferredException(reply.SessionPending, signal);
+            return reply.Success;
+        }
+        catch (Exception) when (supervisor.HasExited) { return true; }
+    }
+
+    private Task<bool> BeginStop(bool recoverExplorer)
+    {
+        var signal = deferredStop.SignalVersion;
+        if (supervisor is not null && !supervisor.CanLaunchSessionAction)
+        {
+            deferredStop.Defer(true, signal);
+            if (supervisor.CanLaunchSessionAction) OnSessionResumed();
+            return Task.FromResult(false);
+        }
+        lock (workspaceShutdownGate)
+        {
+            if (workspaceShutdownInProgress != 0)
+                return workspaceShutdownTask ?? Task.FromResult(false);
+            workspaceShutdownInProgress = 1;
+            workspaceShutdownTask = RestoreAndStopAsync(recoverExplorer);
+            return workspaceShutdownTask;
+        }
+    }
+
+    private async Task<bool> RestoreAndStopAsync(bool recoverExplorer)
+    {
+        var prepared = false;
+        var supervisorPrepared = false;
+        try
+        {
+            var restore = workspaceManager.RestoreForShutdownAsync(
+                minimizedWindowVisibilityService is null ? null : minimizedWindowVisibilityService.RestoreHiddenForShutdown);
+            if (await Task.WhenAny(restore, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != restore)
+            {
+                const string message = "El cierre espera una operación de ventanas que Windows aún no ha terminado; la recuperación sigue disponible.";
+                logger.Error(message);
+                Console.Error.WriteLine(message);
+            }
+            var restored = await restore.ConfigureAwait(false);
+            prepared = restored.Succeeded;
+            Func<Task<bool>>? recover = null;
+            if (recoverExplorer && explorerStoppedByShell && !suppressAutomaticExplorerRecovery)
+            {
+                recover = async () =>
+                {
+                    var recovered = await explorerRecovery.RunAsync(waitForPendingExit: false).ConfigureAwait(false);
+                    if (recovered)
+                    {
+                        explorerStoppedByShell = false;
+                        desktopAreaPolicy.UseMonitorArea = false;
+                    }
+                    return recovered;
+                };
+            }
+            var result = await CompleteRestorationAndStopAsync(
+                Task.FromResult(restored), () =>
+                {
+                    if (!PrepareSupervisorExit())
+                        throw new InvalidOperationException("El supervisor rechazó la preparación de cierre.");
+                    supervisorPrepared = true;
+                    // PostMessage es seguro desde el worker y devuelve el resultado real.
+                    return messageLoop.TryStop();
+                }, recover).ConfigureAwait(false);
+            if (!result.Succeeded)
+            {
+                if (supervisorPrepared) CancelSupervisorExit();
+                ClearDeferredStop();
+                if (prepared) workspaceManager.CancelPreparedShutdown();
+                logger.Error($"No se completó la preparación del cierre: {result.Error}");
+                Console.Error.WriteLine($"No se completó la preparación del cierre: {result.Error}");
+                lock (workspaceShutdownGate) workspaceShutdownInProgress = 0;
+                return false;
+            }
+            return true;
+        }
+        catch (SessionExitDeferredException deferred)
+        {
+            if (prepared) workspaceManager.CancelPreparedShutdown();
+            deferredStop.Defer(deferred.WaitForSignal, deferred.Signal);
+            lock (workspaceShutdownGate) workspaceShutdownInProgress = 0;
+            if (!deferredStop.Waiting && (supervisor is null || supervisor.CanLaunchSessionAction))
+                ScheduleSessionStopRetry();
+            return false;
+        }
+        catch (Exception exception)
+        {
+            ClearDeferredStop();
+            CancelSupervisorExit();
+            if (prepared) workspaceManager.CancelPreparedShutdown();
+            logger.Error("Falló la preparación de cierre de workspaces.", exception);
+            lock (workspaceShutdownGate) workspaceShutdownInProgress = 0;
+            return false;
+        }
+    }
+
+    private void CancelSupervisorExit()
+    {
+        if (supervisor is null || supervisor.HasExited) return;
+        try
+        {
+            if (!supervisor.Send(new(SupervisorCommand.CancelExit)).Success) supervisor.AbandonChannel();
+        }
+        catch (Exception exception)
+        {
+            logger.Error("No se pudo cancelar el cierre supervisado.", exception);
+            supervisor.AbandonChannel();
+        }
+    }
+
+    internal static async Task<WorkspaceOperationResult> CompleteRestorationAndStopAsync(
+        Task<WorkspaceOperationResult> restoration,
+        Func<bool> stop,
+        Func<Task<bool>>? recoverExplorer = null)
+    {
+        var result = await restoration.ConfigureAwait(false);
+        if (result.Succeeded && recoverExplorer is not null && !await recoverExplorer().ConfigureAwait(false))
+            return WorkspaceOperationResult.Failure("Se conserva TenchyShell activo porque no se pudo recuperar Explorer.");
+        if (result.Succeeded && !stop())
+            return WorkspaceOperationResult.Failure("Windows rechazó WM_CLOSE. Se conserva TenchyShell activo.");
+
+        return result;
     }
 
     private void LogOptionalComponentState()
@@ -1282,6 +2035,21 @@ internal sealed class ShellHost : IDisposable
         if (!optionalComponents.ApplicationSearchEnabled)
         {
             logger.Info($"Buscador de aplicaciones opcional deshabilitado; no se crearán catálogo ni launcher. Motivo: {optionalComponents.ApplicationSearchDisabledReason}");
+        }
+    }
+}
+
+internal sealed class ExplorerRecoveryCoordinator(Func<bool, bool> recover)
+{
+    private readonly object gate = new();
+    private Task<bool>? pending;
+
+    public Task<bool> RunAsync(bool waitForPendingExit)
+    {
+        lock (gate)
+        {
+            if (pending is { IsCompleted: false }) return pending;
+            return pending = Task.Run(() => recover(waitForPendingExit));
         }
     }
 }

@@ -6,8 +6,6 @@ namespace TenchyShell.Win32.Tests;
 
 public sealed class ExplorerShellControllerTests
 {
-    private static readonly TimeSpan Millisecond = TimeSpan.FromMilliseconds(1);
-
     [Fact]
     public void WorkspaceTrackingAcceptsAnAltTabRepresentativeWithAnOwner()
     {
@@ -67,7 +65,7 @@ public sealed class ExplorerShellControllerTests
             PackagedActivationDiagnosticStage.CoCreateInstance));
         var activator = new WindowsPackagedApplicationActivator(platform);
 
-        var result = activator.Diagnose("Contoso.Private_123!App", PackagedApplicationActivationContext.LocalServer, "Stopped");
+        var result = activator.Diagnose("Contoso.Private_8wekyb3d8bbwe!App", PackagedApplicationActivationContext.LocalServer, "Stopped");
 
         Assert.False(result.Succeeded);
         Assert.Equal(hresult, result.HResult);
@@ -75,7 +73,7 @@ public sealed class ExplorerShellControllerTests
         Assert.Equal(PackagedApplicationActivationContext.LocalServer, platform.DedicatedMtaContext);
         Assert.Equal(PackagedActivationDiagnosticStage.CoCreateInstance, result.Stage);
         Assert.Equal(1, platform.DedicatedMtaCalls);
-        Assert.DoesNotContain("Contoso.Private_123!App", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Contoso.Private_8wekyb3d8bbwe!App", result.Message, StringComparison.Ordinal);
         Assert.True(result.FinishedAt >= result.StartedAt);
     }
 
@@ -135,73 +133,402 @@ public sealed class ExplorerShellControllerTests
     }
 
     [Fact]
-    public void TryExitCurrentSessionRetriesResidualProcessAndEventuallySucceeds()
+    public void CooperativeExitRequiresTwoSecondsOfAbsence()
     {
-        var platform = new FakePlatform([42], [42], [42], [42], [42], [], []);
-        platform.SetTrayWindows(new IntPtr(1234), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        var controller = new ExplorerShellController(platform);
+        var platform = new FakePlatform(time => time < Seconds(2) ? Sample.Running : Sample.Absent);
+        var result = Run(platform);
 
-        var result = controller.TryExitCurrentSession(
-            TimeSpan.FromMilliseconds(3),
-            TimeSpan.FromMilliseconds(2),
-            Millisecond);
-
-        Assert.True(result.Succeeded, result.Message);
-        Assert.True(result.CanContinueWithoutExplorer);
-        Assert.Equal(ExplorerShellState.Stopped, result.State);
-        Assert.Contains("Intentos previos", result.Message, StringComparison.Ordinal);
+        Assert.True(result.CanContinueWithoutExplorer, result.Message);
+        Assert.False(result.WasForced);
+        Assert.True(result.ShellExitRequested);
+        Assert.Equal(Seconds(4), platform.MonotonicTime);
         Assert.Equal(1, platform.PostCount);
-        Assert.Contains(TimeSpan.FromSeconds(2), platform.Delays);
     }
 
     [Fact]
-    public void TryExitCurrentSessionRequiresTrayAndProcessesToStayAbsentForStablePeriod()
+    public void CooperativeExitWaitsForResidualWithoutSendingEmptyRequests()
     {
-        var platform = new FakePlatform([42], [42], [42], [], []);
-        platform.SetTrayWindows(new IntPtr(1234), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(
-            TimeSpan.FromMilliseconds(4),
-            TimeSpan.FromMilliseconds(2),
-            Millisecond);
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running :
+            time < Seconds(5) ? Sample.Residual : Sample.Absent);
+        var progress = new List<string>();
+        var result = Run(platform, reportProgress: progress.Add);
 
         Assert.True(result.Succeeded, result.Message);
-        Assert.Equal(ExplorerShellState.Stopped, result.State);
-        Assert.Null(result.ProcessId);
-        Assert.Equal(4, platform.DelayCount);
+        Assert.Equal(Seconds(7), platform.MonotonicTime);
+        Assert.Contains(progress, entry => entry.Contains("residual", StringComparison.Ordinal));
+        Assert.Equal(1, platform.PostCount);
     }
 
     [Fact]
-    public void TryExitCurrentSessionRequestsExitAgainWhenTrayReappearsBetweenAttempts()
+    public void CooperativeExitRetriesOnlyWhileTheOriginalShellIsPresent()
     {
-        var platform = new FakePlatform([42], [42], [42], []);
-        platform.SetTrayWindows(new IntPtr(1234), IntPtr.Zero, new IntPtr(5678), IntPtr.Zero);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
-
-        Assert.True(result.Succeeded, result.Message);
-        Assert.Equal(ExplorerShellState.Stopped, result.State);
-        Assert.Equal(2, platform.PostCount);
-        Assert.Equal(1, platform.Delays.Count(duration => duration == TimeSpan.FromSeconds(2)));
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionFailsAfterFourAttemptsAndNeverTerminatesProcess()
-    {
-        var platform = new FakePlatform([42]);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
+        var platform = new FakePlatform();
+        var result = Run(platform);
 
         Assert.False(result.Succeeded);
-        Assert.False(result.CanContinueWithoutExplorer);
         Assert.Equal(ExplorerShellState.Running, result.State);
-        Assert.Contains("Se agotaron 4 intentos", result.Message, StringComparison.Ordinal);
+        Assert.Equal(Seconds(8), platform.MonotonicTime);
         Assert.Equal(4, platform.PostCount);
-        Assert.Equal(3, platform.Delays.Count(duration => duration == TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, platform.TerminateCount);
     }
+
+    [Fact]
+    public void CooperativeExitResendsWhenTheSameShellReappears()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running :
+            time < Seconds(2) ? Sample.Residual : time < Seconds(4) ? Sample.Running : Sample.Absent);
+
+        Assert.True(Run(platform).Succeeded);
+        Assert.Equal(2, platform.PostCount);
+    }
+
+    [Fact]
+    public void CooperativeExitReportsRejectedMessage()
+    {
+        var platform = new FakePlatform { PostSucceeds = false, LastError = 5 };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("error Win32 5", result.Message, StringComparison.Ordinal);
+        Assert.Equal(4, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRequiresBothDesktopAndTrayToDisappear()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running :
+            new Sample([42], HasTray: false, HasDesktop: true));
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("escritorio presente", result.Message, StringComparison.Ordinal);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void InitiallyAbsentExplorerStillRequiresStablePeriod()
+    {
+        var platform = new FakePlatform(_ => Sample.Absent);
+        var result = Run(platform);
+
+        Assert.True(result.CanContinueWithoutExplorer);
+        Assert.False(result.ShellExitRequested);
+        Assert.Equal(Seconds(2), platform.MonotonicTime);
+        Assert.Equal(0, platform.PostCount);
+        Assert.Equal(0, platform.OpenCount);
+    }
+
+    [Fact]
+    public void InitiallyAbsentExplorerThatAppearsDuringVerificationAborts()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Absent : Sample.Running);
+
+        Assert.False(Run(platform).Succeeded);
+        Assert.Equal(0, platform.PostCount);
+    }
+
+    [Fact]
+    public void InitiallyResidualExplorerIsNeverForced()
+    {
+        var platform = new FakePlatform(_ => Sample.Residual);
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.ResidualProcess, result.State);
+        Assert.Equal(0, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void InitiallyResidualExplorerCanExitNaturally()
+    {
+        var platform = new FakePlatform(time => time < Seconds(2) ? Sample.Residual : Sample.Absent);
+        var result = Run(platform, allowForce: true);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(Seconds(4), platform.MonotonicTime);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CurrentSessionStateDistinguishesPartialShellFromFullyRunning()
+    {
+        var platform = new FakePlatform(_ => new Sample([42], HasTray: true, HasDesktop: false));
+        var result = new ExplorerShellController(platform).GetCurrentSessionState();
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.ResidualProcess, result.State);
+        Assert.Equal(42, result.ProcessId);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void CooperativeExitRejectsUnidentifiedOrMultipleInitialProcesses(int count)
+    {
+        var platform = new FakePlatform(_ => new Sample(Enumerable.Range(40, count).ToArray()));
+        var result = Run(platform);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.Ambiguous, result.State);
+        Assert.Equal(0, platform.PostCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRejectsTrayFromAnotherProcess()
+    {
+        var platform = new FakePlatform(_ => new Sample([42], TrayOwner: 99));
+        var result = Run(platform);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("PID 99", result.Message, StringComparison.Ordinal);
+        Assert.Equal(0, platform.PostCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRejectsDesktopFromAnotherProcess()
+    {
+        var platform = new FakePlatform(_ => new Sample([42], DesktopOwner: 99));
+        var result = Run(platform);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("escritorio PID 99", result.Message, StringComparison.Ordinal);
+        Assert.Equal(0, platform.PostCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRejectsRelaunchedExplorerWithoutAVisibleShell()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running :
+            new Sample([99], HasTray: false, HasDesktop: false));
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("PID 99", result.Message, StringComparison.Ordinal);
+        Assert.Equal(1, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRejectsAdditionalExplorerProcess()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : new Sample([42, 99]));
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.Ambiguous, result.State);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CooperativeExitRequiresVerifiedProcessIdentityBeforePosting()
+    {
+        var platform = new FakePlatform { FailOpenProcess = true };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.Ambiguous, result.State);
+        Assert.Equal(0, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CancellationStopsNewCooperativeRequests()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var platform = new FakePlatform { OnDelay = cancellation.Cancel };
+        var result = Run(platform, allowForce: true, cancellationToken: cancellation.Token);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("cancelada", result.Message, StringComparison.Ordinal);
+        Assert.Equal(1, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void DefaultCooperativeExitNeverTerminatesPersistentResidual()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual);
+        var result = Run(platform);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ExplorerShellState.ResidualProcess, result.State);
+        Assert.Equal(1, platform.PostCount);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void AuthorizedFallbackWaitsForExactResidualHandleAndStableAbsence()
+    {
+        var platform = new FakePlatform();
+        platform.Samples = time => time < Seconds(1) ? Sample.Running :
+            platform.TerminateCount == 0 || time < Seconds(9) ? Sample.Residual : Sample.Absent;
+        var result = Run(platform, allowForce: true);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.True(result.WasForced);
+        Assert.Equal(Seconds(11), platform.MonotonicTime);
+        Assert.Equal(1, platform.TerminateCount);
+        Assert.Equal(42, platform.TerminatedProcessId);
+        Assert.Equal(Seconds(8), platform.TerminatedAt);
+    }
+
+    [Fact]
+    public void AuthorizedFallbackRequiresStableAbsenceOfBothSurfaces()
+    {
+        var platform = new FakePlatform(time => time < Seconds(7) ? Sample.Running : Sample.Residual);
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void AuthorizedFallbackRequiresVerifiedPermissionsIdentityAndNoApplicationWindows(
+        bool canTerminate, bool validIdentity, bool noApplicationWindows)
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual)
+        {
+            CanTerminate = canTerminate,
+            ValidIdentity = validIdentity,
+            NoApplicationWindows = noApplicationWindows
+        };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.False(result.WasForced);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void AuthorizedFallbackRejectsChangedObservationImmediatelyBeforeTermination()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual);
+        platform.OnApplicationWindowQuery = () =>
+            platform.Samples = _ => new Sample([99], false, false);
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void NaturalExitDuringFallbackVerificationStillRequiresStableAbsence()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual);
+        platform.OnApplicationWindowQuery = () => platform.Samples = _ => Sample.Absent;
+        var result = Run(platform, allowForce: true);
+
+        Assert.True(result.Succeeded, result.Message);
+        Assert.False(result.WasForced);
+        Assert.Equal(Seconds(10), platform.MonotonicTime);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void RejectedCooperativeRequestNeverAuthorizesForcedExit()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual)
+        {
+            PostSucceeds = false
+        };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void AuthorizedFallbackRechecksApplicationWindowsAfterIdentityValidation()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual);
+        var validations = 0;
+        platform.OnValidateIdentity = () =>
+        {
+            if (++validations == 2) platform.NoApplicationWindows = false;
+        };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void CancellationAtFallbackPreventsTerminateProcess()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual);
+        var result = Run(platform, allowForce: true, cancellationToken: cancellation.Token,
+            reportProgress: message =>
+            {
+                if (message.Contains("terminación forzada", StringComparison.Ordinal))
+                    cancellation.Cancel();
+            });
+
+        Assert.False(result.Succeeded);
+        Assert.False(result.WasForced);
+        Assert.Equal(0, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void SuccessfulTerminationRequestWithoutSignalTimesOut()
+    {
+        var platform = new FakePlatform();
+        platform.Samples = time => time < Seconds(1) ? Sample.Running :
+            platform.TerminateCount == 0 ? Sample.Residual : Sample.Absent;
+        platform.ExitSignal = () => false;
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.True(result.WasForced);
+        Assert.Equal(Seconds(13), platform.MonotonicTime);
+        Assert.Equal(1, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void TerminationFailureAbortsWithoutAdditionalAttempts()
+    {
+        var platform = new FakePlatform(time => time < Seconds(1) ? Sample.Running : Sample.Residual)
+        {
+            TerminateSucceeds = false,
+            LastError = 5
+        };
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.True(result.WasForced);
+        Assert.Contains("error Win32 5", result.Message, StringComparison.Ordinal);
+        Assert.Equal(1, platform.TerminateCount);
+    }
+
+    [Fact]
+    public void RelaunchAfterForceAbortsWithoutTerminatingNewPid()
+    {
+        var platform = new FakePlatform();
+        platform.Samples = time => time < Seconds(1) ? Sample.Running :
+            platform.TerminateCount == 0 ? Sample.Residual : new Sample([99], TrayOwner: 99, DesktopOwner: 99);
+        var result = Run(platform, allowForce: true);
+
+        Assert.False(result.Succeeded);
+        Assert.True(result.WasForced);
+        Assert.Contains("PID 99", result.Message, StringComparison.Ordinal);
+        Assert.Equal(1, platform.TerminateCount);
+        Assert.Equal(42, platform.TerminatedProcessId);
+    }
+
+    private static TimeSpan Seconds(int value) => TimeSpan.FromSeconds(value);
+
+    private static ExplorerShellExitResult Run(
+        FakePlatform platform,
+        bool allowForce = false,
+        CancellationToken cancellationToken = default,
+        Action<string>? reportProgress = null) =>
+        new ExplorerShellController(platform).TryExitCurrentSession(
+            Seconds(8), Seconds(2), Seconds(1), allowForce, cancellationToken, reportProgress, Seconds(5));
 
     private static WorkspaceWindowSnapshot CreateWorkspaceWindow(
         IntPtr? owner = null,
@@ -220,176 +547,101 @@ public sealed class ExplorerShellControllerTests
             ExtendedStyle: extendedStyle,
             IsCloaked: false);
 
-    [Fact]
-    public void TryExitCurrentSessionRejectsRelaunchedExplorer()
+    private sealed record Sample(
+        int[] Processes, bool HasTray = true, bool HasDesktop = true, int TrayOwner = 42, int DesktopOwner = 42)
     {
-        var platform = new FakePlatform([42], [99]);
-        platform.SetTrayWindows(new IntPtr(1234), IntPtr.Zero, new IntPtr(5678));
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(
-            TimeSpan.FromMilliseconds(3),
-            TimeSpan.FromMilliseconds(2),
-            Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("PID 99", result.Message, StringComparison.Ordinal);
+        public static Sample Running => new([42]);
+        public static Sample Residual => new([42], false, false);
+        public static Sample Absent => new([], false, false);
     }
 
-    [Theory]
-    [InlineData(0)]
-    [InlineData(2)]
-    public void TryExitCurrentSessionRequiresExactlyOneInitialExplorer(int count)
+    private sealed class FakePlatform(Func<TimeSpan, Sample>? samples = null) : IExplorerShellPlatform
     {
-        var ids = Enumerable.Range(40, count).ToArray();
-        var platform = new FakePlatform(ids);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("exactamente un explorer.exe", result.Message, StringComparison.Ordinal);
-        Assert.Equal(0, platform.PostCount);
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionAcceptsAnAlreadyStoppedExplorer()
-    {
-        var platform = new FakePlatform([]) { TrayWindow = IntPtr.Zero };
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
-
-        Assert.True(result.Succeeded);
-        Assert.True(result.CanContinueWithoutExplorer);
-        Assert.Null(result.ProcessId);
-        Assert.Equal(ExplorerShellState.Stopped, result.State);
-        Assert.Contains("ya estaba ausente", result.Message, StringComparison.Ordinal);
-        Assert.Equal(0, platform.PostCount);
-    }
-
-    [Fact]
-    public void CurrentSessionStateDoesNotAllowRecoveryWhenExplorerIsResidual()
-    {
-        var platform = new FakePlatform([42]) { TrayWindow = IntPtr.Zero };
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.GetCurrentSessionState();
-
-        Assert.False(result.Succeeded);
-        Assert.False(result.CanContinueWithoutExplorer);
-        Assert.Equal(ExplorerShellState.ResidualProcess, result.State);
-        Assert.Equal(42, result.ProcessId);
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionRejectsTrayFromAnotherProcess()
-    {
-        var platform = new FakePlatform([42]) { TrayProcessId = 99 };
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("PID 99", result.Message, StringComparison.Ordinal);
-        Assert.Equal(0, platform.PostCount);
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionReportsRejectedExitMessage()
-    {
-        var platform = new FakePlatform([42]) { PostSucceeds = false, LastError = 5 };
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(Millisecond, Millisecond, Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("error Win32 5", result.Message, StringComparison.Ordinal);
-        Assert.Equal(4, platform.PostCount);
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionRejectsAmbiguousStateAfterRequest()
-    {
-        var platform = new FakePlatform([42], [42, 99]);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(
-            TimeSpan.FromMilliseconds(2),
-            Millisecond,
-            Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("ambiguo", result.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void TryExitCurrentSessionTimesOutWhenOriginalProcessRemains()
-    {
-        var platform = new FakePlatform([42]);
-        var controller = new ExplorerShellController(platform);
-
-        var result = controller.TryExitCurrentSession(
-            TimeSpan.FromMilliseconds(2),
-            Millisecond,
-            Millisecond);
-
-        Assert.False(result.Succeeded);
-        Assert.Contains("Shell_TrayWnd", result.Message, StringComparison.Ordinal);
-        Assert.Equal(11, platform.DelayCount);
-    }
-
-    private sealed class FakePlatform(params int[][] processSamples) : IExplorerShellPlatform
-    {
-        private readonly Queue<int[]> samples = new(processSamples);
-        private int[] lastSample = [];
+        public Func<TimeSpan, Sample> Samples { get; set; } = samples ?? (_ => Sample.Running);
+        private Sample Current => Samples(MonotonicTime);
 
         public int CurrentSessionId => 8;
         public int LastError { get; set; }
-        public IntPtr TrayWindow { get; set; } = new(1234);
-        public int TrayProcessId { get; set; } = 42;
+        public TimeSpan MonotonicTime { get; private set; }
         public bool PostSucceeds { get; set; } = true;
+        public bool TerminateSucceeds { get; set; } = true;
+        public bool CanTerminate { get; set; } = true;
+        public bool ValidIdentity { get; set; } = true;
+        public bool NoApplicationWindows { get; set; } = true;
+        public bool FailOpenProcess { get; set; }
         public int PostCount { get; private set; }
-        public int DelayCount { get; private set; }
-        public List<TimeSpan> Delays { get; } = [];
-
-        public void SetTrayWindows(params IntPtr[] samples)
-        {
-            foreach (var sample in samples) traySamples.Enqueue(sample);
-        }
-
+        public int OpenCount { get; private set; }
+        public int TerminateCount { get; private set; }
+        public int? TerminatedProcessId { get; private set; }
+        public TimeSpan? TerminatedAt { get; private set; }
+        public Action? OnDelay { get; set; }
+        public Action? OnApplicationWindowQuery { get; set; }
+        public Action? OnValidateIdentity { get; set; }
+        public Func<bool>? ExitSignal { get; set; }
         public IReadOnlyList<int> GetExplorerProcessIds(int sessionId)
         {
             Assert.Equal(8, sessionId);
-            if (samples.Count > 0) lastSample = samples.Dequeue();
-            return lastSample;
+            return Current.Processes;
         }
 
-        private readonly Queue<IntPtr> traySamples = new();
-
-        public IntPtr FindShellTrayWindow()
-        {
-            if (traySamples.Count > 0) TrayWindow = traySamples.Dequeue();
-            return TrayWindow;
-        }
-
-        public int GetWindowProcessId(IntPtr window)
-        {
-            Assert.Equal(TrayWindow, window);
-            return TrayProcessId;
-        }
+        public IntPtr FindShellTrayWindow() => Current.HasTray ? new IntPtr(1234) : IntPtr.Zero;
+        public IntPtr FindShellDesktopWindow() => Current.HasDesktop ? new IntPtr(5678) : IntPtr.Zero;
+        public int GetWindowProcessId(IntPtr window) =>
+            window == new IntPtr(1234) ? Current.TrayOwner : Current.DesktopOwner;
 
         public bool PostExplorerExit(IntPtr window)
         {
-            Assert.Equal(TrayWindow, window);
+            Assert.Equal(FindShellTrayWindow(), window);
             PostCount++;
             return PostSucceeds;
         }
 
-        public void Delay(TimeSpan duration)
+        public IExplorerProcess OpenExplorerProcess(int processId, int sessionId, bool allowTerminate)
         {
-            DelayCount++;
-            Delays.Add(duration);
+            Assert.Equal(8, sessionId);
+            Assert.Equal(42, processId);
+            OpenCount++;
+            if (FailOpenProcess) throw new InvalidOperationException("Identidad sin verificar.");
+            return new FakeProcess(this, processId, allowTerminate);
+        }
+
+        public bool HasNoApplicationWindows(int processId)
+        {
+            Assert.Equal(42, processId);
+            OnApplicationWindowQuery?.Invoke();
+            return NoApplicationWindows;
+        }
+
+        public void Delay(TimeSpan duration, CancellationToken cancellationToken)
+        {
+            MonotonicTime += duration;
+            OnDelay?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        private sealed class FakeProcess(FakePlatform platform, int processId, bool allowTerminate) : IExplorerProcess
+        {
+            public int ProcessId => processId;
+            public bool HasExited => platform.ExitSignal?.Invoke() ?? !platform.Current.Processes.Contains(processId);
+            public bool CanTerminate => allowTerminate && platform.CanTerminate;
+            public bool ValidateIdentity()
+            {
+                platform.OnValidateIdentity?.Invoke();
+                return platform.ValidIdentity;
+            }
+
+            public bool TryTerminate(out int error)
+            {
+                platform.TerminateCount++;
+                platform.TerminatedProcessId = ProcessId;
+                platform.TerminatedAt = platform.MonotonicTime;
+                error = platform.LastError;
+                return platform.TerminateSucceeds;
+            }
+
+            public void Dispose()
+            {
+            }
         }
     }
 

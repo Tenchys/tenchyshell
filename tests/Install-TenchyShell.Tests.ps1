@@ -11,6 +11,35 @@ Describe "Install-TenchyShell.ps1" {
         $userConfig = Join-Path $TestDrive ".config\\tenchyshell\\config.toml"
     }
 
+    Context "Arke dependency detection" {
+        BeforeEach {
+            Mock Get-Command { [pscustomobject]@{ Name = 'wt.exe' } } -ParameterFilter { $Name -eq 'wt.exe' }
+        }
+
+        It "reports Arke when its standard executable exists" {
+            Mock Test-Path { $true } -ParameterFilter { $LiteralPath -eq (Join-Path $env:ProgramFiles 'Arke\arke.exe') }
+            Mock Write-Host { }
+            & $installer -SourceDirectory $release -InstallDirectory $installDirectory -UserConfigPath $userConfig -WhatIf
+            Assert-MockCalled Write-Host -ParameterFilter { $Object -like '*Arke está disponible*' } -Times 1
+            Test-Path -LiteralPath $installDirectory | Should -BeFalse
+        }
+
+        It "warns when Arke is absent without installing it" {
+            Mock Test-Path { $false } -ParameterFilter { $LiteralPath -eq (Join-Path $env:ProgramFiles 'Arke\arke.exe') }
+            $warnings = @()
+            & $installer -SourceDirectory $release -InstallDirectory $installDirectory -UserConfigPath $userConfig -WhatIf -WarningVariable warnings
+            @($warnings | Where-Object { $_ -like '*No se encontró Arke*' }).Count | Should -Be 1
+            Test-Path -LiteralPath $installDirectory | Should -BeFalse
+        }
+    }
+
+    It "requires WinGet when Windows Terminal is missing" {
+        Mock Get-Command { $null } -ParameterFilter { $Name -in @('wt.exe', 'winget.exe') }
+        { & $installer -SourceDirectory $release -InstallDirectory $installDirectory -UserConfigPath $userConfig -WhatIf } |
+            Should -Throw '*falta Windows Terminal*'
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+    }
+
     It "requires exactly one source input" {
         { & $installer -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
             Should -Throw "*exactamente uno*"
@@ -126,5 +155,41 @@ Describe "Install-TenchyShell.ps1" {
 
         (Get-Content -LiteralPath $userConfig -Raw).TrimEnd() | Should -Be "[applications]`nbrowser = 'custom.exe'"
         (Get-Content -LiteralPath $existingScript -Raw).TrimEnd() | Should -Be "custom script"
+    }
+
+    It "stages an update and preserves non-release files" {
+        & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
+        $customFile = Join-Path $installDirectory "local.txt"
+        Set-Content -LiteralPath $customFile -Value "custom"
+        Set-Content -LiteralPath (Join-Path $release "TenchyShell.exe") -Value "new release"
+        & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
+        (Get-Content -LiteralPath (Join-Path $installDirectory "TenchyShell.exe")) | Should -Be "new release"
+        (Get-Content -LiteralPath $customFile) | Should -Be "custom"
+        @(Get-ChildItem -LiteralPath $TestDrive -Force -Filter ".TenchyShell.*").Count | Should -Be 0
+    }
+
+    It "keeps the original installation when staging cannot read the release" {
+        & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
+        $current = Join-Path $installDirectory "TenchyShell.exe"
+        Set-Content -LiteralPath $current -Value "original"
+        $lockedFile = [IO.File]::Open((Join-Path $release "TenchyShell.exe"), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            { & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } | Should -Throw
+            (Get-Content -LiteralPath $current) | Should -Be "original"
+        } finally {
+            $lockedFile.Dispose()
+        }
+        @(Get-ChildItem -LiteralPath $TestDrive -Force -Filter ".TenchyShell.*").Count | Should -Be 0
+    }
+
+    It "restores the previous directory when activating the staged update fails" {
+        & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
+        $current = Join-Path $installDirectory "TenchyShell.exe"
+        Set-Content -LiteralPath $current -Value "original"
+        Set-Content -LiteralPath (Join-Path $release "TenchyShell.exe") -Value "new release"
+        Mock Move-Item -ParameterFilter { $LiteralPath -match '\.TenchyShell\.stage\.' } { throw "simulated activation failure" }
+        { & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } | Should -Throw "*simulated activation failure*"
+        (Get-Content -LiteralPath $current) | Should -Be "original"
+        @(Get-ChildItem -LiteralPath $TestDrive -Force -Filter ".TenchyShell.*").Count | Should -Be 0
     }
 }

@@ -39,11 +39,12 @@ public sealed class ShellConfiguration
 
     public WallpaperConfiguration Wallpaper { get; init; } = new();
 
+    public ScreenshotConfiguration Screenshots { get; init; } = new();
+
     public BenchmarkConfiguration Benchmark { get; init; } = new();
 
     public LoggingConfiguration Logging { get; init; } = new();
 
-    public NotificationConfiguration Notifications { get; init; } = new();
 
     public DockConfiguration Dock { get; init; } = DockConfiguration.CreateDefault();
 
@@ -52,6 +53,14 @@ public sealed class ShellConfiguration
     public LocalApiConfiguration Api { get; init; } = new();
 
     public static ShellConfiguration CreateDefault() => new();
+}
+
+public sealed class ScreenshotConfiguration
+{
+    public bool Enabled { get; init; } = true;
+    public string RegionHotkey { get; init; } = "Alt+S";
+    public string FullHotkey { get; init; } = "Alt+Shift+S";
+    public string Directory { get; init; } = Environment.ExpandEnvironmentVariables("%LOCALAPPDATA%/TenchyShell/Screenshots");
 }
 
 public sealed class DockConfiguration
@@ -70,10 +79,11 @@ public sealed class DockConfiguration
                 new DockItemConfiguration { Id = "windows", Title = "Minimizadas", Action = "windows" }}},
             new DockCategoryConfiguration { Id = "aplicaciones", Title = "Aplicaciones", Order = 20, Items = new[] {
                 new DockItemConfiguration { Id = "terminal", Title = "Terminal", Action = "terminal" },
-                new DockItemConfiguration { Id = "files", Title = "Yazi", Action = "files" },
+                new DockItemConfiguration { Id = "files", Title = "Archivos", Action = "files" },
                 new DockItemConfiguration { Id = "browser", Title = "Navegador", Action = "browser" },
                 new DockItemConfiguration { Id = "launcher", Title = "Launcher", Action = "launcher" }}},
             new DockCategoryConfiguration { Id = "sesion", Title = "Sesión", Order = 30, Items = new[] {
+                new DockItemConfiguration { Id = "exit-shell", Title = "Cerrar TenchyShell", Action = "exit-shell" },
                 new DockItemConfiguration { Id = "logout", Title = "Cerrar sesión", Action = "logout" },
                 new DockItemConfiguration { Id = "shutdown", Title = "Apagar", Action = "shutdown" },
                 new DockItemConfiguration { Id = "restart", Title = "Reiniciar", Action = "restart" },
@@ -119,12 +129,6 @@ public sealed class LoggingConfiguration
     public bool Console { get; init; }
 }
 
-public sealed class NotificationConfiguration
-{
-    /// <summary>Requiere el bridge MSIX opcional y autorización del usuario.</summary>
-    public bool Enabled { get; init; }
-}
-
 public enum TuiWidgetType
 {
     Unknown,
@@ -166,18 +170,39 @@ public sealed class TuiWidgetConfiguration
 
 public sealed class TerminalConfiguration
 {
-    public string Command { get; init; } = "wezterm-gui.exe";
+    private string? fileManagerArguments;
+    private string? commandArguments;
 
-    public string FileManagerArguments { get; init; } = "start --always-new-process --";
+    public string Command { get; init; } = "wt.exe";
+
+    // Preserve the historical argument defaults for explicitly configured terminals.
+    private bool IsWindowsTerminal => string.Equals(
+        Path.GetFileNameWithoutExtension(Command), "wt", StringComparison.OrdinalIgnoreCase);
+
+    public string FileManagerArguments
+    {
+        get => fileManagerArguments ?? (IsWindowsTerminal ? "-w new new-tab" : "start --always-new-process --");
+        init => fileManagerArguments = value;
+    }
 
     public string CommandShell { get; init; } = "powershell.exe";
 
-    public string CommandArguments { get; init; } = "start --always-new-process -- {shell} -NoExit -Command";
+    public string CommandArguments
+    {
+        get => commandArguments ?? (IsWindowsTerminal
+            ? "-w new new-tab {shell} -NoExit -Command"
+            : "start --always-new-process -- {shell} -NoExit -Command");
+        init => commandArguments = value;
+    }
 }
 
 public sealed class FileManagerConfiguration
 {
-    public string Command { get; init; } = "yazi.exe";
+    public const string DefaultCommand = "%ProgramFiles%/Arke/arke.exe";
+
+    public string Command { get; init; } = Environment.ExpandEnvironmentVariables(DefaultCommand);
+
+    public bool UseTerminal { get; init; }
 }
 
 public sealed class LauncherConfiguration
@@ -201,6 +226,8 @@ public sealed class ApplicationConfiguration
 
 public sealed class HotkeyConfiguration
 {
+    public bool OverrideConflicts { get; init; }
+
     public string Terminal { get; init; } = "Win+Enter";
 
     public string Files { get; init; } = "Win+E";

@@ -1,6 +1,6 @@
 # Checklist manual — TenchyShell MVP 0.7
 
-Ejecutar estas pruebas en Windows 11 Pro. Antes de comenzar, confirmar que `wezterm-gui.exe`, `yazi.exe` y el navegador indicado en TOML están disponibles.
+Ejecutar estas pruebas en Windows 11 Pro. Antes de comenzar, confirmar que `wt.exe`, Arke y el navegador indicado en TOML están disponibles. Si se usa Yazi, configurar `use_terminal = true` y comprobar `yazi.exe`.
 
 ## Preparación
 
@@ -21,7 +21,7 @@ Antes de iniciar una sesión de prueba, ejecutar:
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --check config/TenchyShell.example.toml
 ```
 
-El comando no registra hotkeys, no inicia ventanas y no detiene Explorer. Debe mostrar `[OK]` para WezTerm, PowerShell, Yazi y el navegador configurado. Si una dependencia no está instalada, corregirla o confirmar que la advertencia es esperada.
+El comando no registra hotkeys, no inicia ventanas y no detiene Explorer. Debe mostrar `[OK]` para Windows Terminal, PowerShell, Arke y el navegador configurado. Si una dependencia no está instalada, corregirla o confirmar que la advertencia es esperada.
 
 Para generar artefactos reproducibles:
 
@@ -37,7 +37,7 @@ Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publ
 - [ ] Con el árbol limpio, ejecutar `dotnet test TenchyShell.slnx`, `./scripts/test-installer.ps1` y `./scripts/publish.ps1 -Configuration Release`.
 - [ ] Crear el tag temporal `v0.7.7-test.1` y confirmar en GitHub Actions build Release, pruebas .NET, Pester, ZIP, checksum y GitHub Release.
 - [ ] Descargar ZIP, `.sha256` y `Install-TenchyShell.ps1`; comprobar el checksum e instalar en una carpeta de prueba con el bootstrapper.
-- [ ] Ejecutar `TenchyShell.exe --check` desde la instalación. Confirmar que WezTerm y Yazi se detectan o se instalan mediante WinGet.
+- [ ] Ejecutar `TenchyShell.exe --check` desde la instalación. Confirmar que Windows Terminal se detecta o se instala mediante WinGet y que el instalador detecta Arke en su ruta habitual o advierte si falta.
 - [ ] Cambiar el navegador en `%USERPROFILE%\.config\tenchyshell\config.toml`, reinstalar y confirmar que el TOML y scripts existentes se conservan.
 - [ ] En un usuario secundario o VM, ejecutar el perfil publicado con `--without-explorer`, recuperar Explorer con `Ctrl+Alt+Shift+E` y confirmar que Winlogon no cambia.
 - [ ] Conservar URL de CI, checksum, salida de `--check` y resultados de la sesión aislada antes de eliminar el release y tag temporales.
@@ -70,8 +70,9 @@ Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publ
 
 - [ ] Confirmar que existe un log en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log`.
 - [ ] `Ctrl+Alt+Space`: el launcher aparece, recibe foco, busca una aplicación Win32 y una MSIX; `Enter` las abre y `Escape` cancela.
-- [ ] `Ctrl+Alt+Enter`: abre WezTerm.
-- [ ] `Ctrl+Alt+E`: abre Yazi en una única ventana de WezTerm.
+- [ ] `Ctrl+Alt+Enter`: abre Windows Terminal.
+- [ ] `Ctrl+Alt+E`: abre Arke directamente. Con Yazi configurado mediante `use_terminal = true`, abre Yazi en una única ventana de Windows Terminal.
+- [ ] En el perfil sin Explorer, `Win+F` abre Arke directamente.
 - [ ] `Ctrl+Alt+B`: abre el navegador configurado.
 - [ ] `Ctrl+Alt+Q`: cierra Bloc de notas y permite su diálogo normal de guardado cuando corresponde.
 - [ ] `Ctrl+Alt+1` y `Ctrl+Alt+2`: alternan entre dos workspaces sin terminar las aplicaciones.
@@ -80,21 +81,12 @@ Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publ
 - [ ] `Ctrl+Alt+Shift+Right/Left`: aumenta y reduce el tamaño sin salir del monitor.
 - [ ] `Ctrl+Alt+M` y `Ctrl+Alt+R`: maximiza y restaura la ventana activa.
 - [ ] `Ctrl+Alt+F`: devuelve el foco a la ventana activa válida.
-- [ ] `Ctrl+Alt+T`: muestra la bandeja propia sin iniciar ni enfocar Explorer; `Tab`/flechas navegan, `Enter` abre terminal/Yazi/navegador y `Escape` la cierra.
+- [ ] `Ctrl+Alt+T`: muestra la bandeja propia sin iniciar ni enfocar Explorer; `Tab`/flechas navegan, `Enter` abre terminal/gestor de archivos/navegador y `Escape` la cierra.
 - [ ] Con al menos dos idiomas o distribuciones habilitados en Windows, abrir la bandeja sobre Notepad, seleccionar `Idioma` y elegir la otra opción con flechas y `Enter`; comprobar que el texto introducido usa la nueva distribución. El elemento activo se marca con `*` y el dock muestra su etiqueta (`ES`/`EN` por defecto).
-- [ ] Repetir el cambio desde WezTerm y una aplicación MSIX. Si un IME o una aplicación elevada rechaza el cambio, confirmar que TenchyShell registra el error y continúa funcionando.
+- [ ] Repetir el cambio desde Windows Terminal y una aplicación MSIX. Si un IME o una aplicación elevada rechaza el cambio, confirmar que TenchyShell registra el error y continúa funcionando.
 - [ ] Con `config/TenchyShell.example.toml`, el elemento `Mouse` actualiza su texto mediante `scripts/mouse-battery.example.ps1`; si no hay batería WMI, muestra `N/D` sin terminar el shell.
 - [ ] `Ctrl+Alt+S`: muestra y oculta el panel informativo sin robar el foco; el borde izquierdo lo muestra temporalmente.
 - [ ] Al hacer clic sobre el panel izquierdo visible, se abre el menú desplegable de bandeja a su derecha.
-- [ ] Con `[notifications] enabled = true`, el bridge MSIX instalado y el permiso concedido mediante `TenchyShell.NotificationBridge.exe --request-access`, generar una notificación de una aplicación normal: aparece una tarjeta en la esquina inferior derecha durante unos seis segundos, sin iniciar Explorer ni robar el foco.
-- [ ] Con `[benchmark] enabled = true` y `[notifications] enabled = true`, iniciar con `--test-notification` y comprobar que se muestra una sola tarjeta local. Sin benchmark o sin notificaciones, el argumento debe rechazar el inicio con un error claro.
-- [ ] Comprobar que la tarjeta muestra el icono de la aplicación si Windows lo entrega; si no existe o es inválido, la notificación sigue siendo legible.
-- [ ] Abrir `Notificaciones` desde la bandeja, verificar el historial de la sesión y descartar un elemento. La aplicación origen conserva el descarte y no se activa ningún contenido.
-- [ ] Con el emisor MSIX instalado y el flujo real habilitado, emitir un burst de notificaciones y comprobar que las tarjetas se presentan sin bloquear el teclado/message loop, que el orden del historial es estable y que se respeta el límite de 100 elementos.
-- [ ] Repetir los escenarios con icono disponible, icono ausente y recurso de icono inválido; en todos los casos la tarjeta sigue siendo legible y los recursos se liberan al retirar, expirar o cerrar la tarjeta.
-- [ ] Retirar una notificación desde la tarjeta y desde el historial; dejar otra expirar y cerrar la superficie con una tarjeta visible. Confirmar que no quedan tarjetas/timers activos ni errores no recuperables.
-- [ ] Con `[notifications] enabled = false`, iniciar el shell y confirmar que no se inicia el bridge, la superficie ni timers de notificaciones, no aparece historial visible y no se emite telemetría de notificaciones.
-- [ ] Para la comparación de rendimiento, medir baseline y variante en Release con cinco repeticiones del flujo real MSIX/pipe, mismo burst y condiciones; conservar resultados fuera del repositorio. Si no hay entorno controlado Windows 11, registrar la comparación como pendiente y no afirmar mejora ni añadir caché.
 - [ ] En la bandeja, `Red` muestra el estado de las interfaces y `Enter` actualiza el centro propio sin iniciar Explorer.
 - [ ] Si existe Wi-Fi, `Red` lista cada SSID con porcentaje de señal, protección y `[Conectar]`/`[Desconectar]`; seleccionar la acción actualiza el estado sin iniciar Explorer.
 - [ ] Si existe Ethernet activa, `Red` indica `Cable`, la IP IPv4 y la velocidad negociada (`100 Mb/s`, `1 Gb/s` o similar), y permite `[Desconectar]`.
@@ -106,6 +98,14 @@ Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publ
 - [ ] Cerrar TenchyShell con `Ctrl+C`; confirmar en el log que se liberaron hotkeys y recursos.
 - [ ] Intentar abrir una segunda instancia; confirmar que informa que ya existe una en ejecución.
 
+## Ventanas elevadas — comprobación opcional
+
+Realiza la prueba con Explorer disponible, TenchyShell con permisos normales y documentos guardados. No eleves aplicaciones automáticamente para esta prueba. Si ya tienes una ventana elevada disponible y es seguro usarla, comprueba lo siguiente.
+
+- [ ] Prueba primero el posicionamiento y el cambio de workspace con una ventana normal de prueba.
+- [ ] Repite con la ventana ya elevada e intenta posicionarla y cambiar de workspace. Anota si permanece visible, se mueve o rechaza la operación. Revisa el log por errores como `Win32=5`; la ausencia del código no descarta restricciones de Windows.
+- [ ] Comprueba que TenchyShell sigue respondiendo y que puedes regresar al workspace original. Si la ventana queda oculta o inaccesible, usa una terminal o el Administrador de tareas y conserva disponible el atajo de recuperación de Explorer.
+
 ## Perfil sin Explorer
 
 Solo en una VM o usuario secundario:
@@ -114,20 +114,42 @@ Solo en una VM o usuario secundario:
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer config/TenchyShell.without-explorer.example.toml
 ```
 
-En este perfil, TenchyShell espera que desaparezcan tanto `Shell_TrayWnd`
-como todos los procesos `explorer.exe` de la sesión y exige que ambas
-condiciones permanezcan estables durante 2 segundos. Realiza un intento
-inicial y hasta tres reintentos, con 2 segundos entre ellos; si Explorer no
-termina, aborta el arranque antes de iniciar la sesión normal.
+En este perfil, TenchyShell espera que desaparezcan `Shell_TrayWnd`, la
+ventana de escritorio del shell y todos los procesos `explorer.exe` de la
+sesión durante un intervalo estable de 2 segundos. Conserva una terminal
+funcional y el Administrador de tareas como vías independientes de
+recuperación.
 
-- [ ] Iniciar el perfil sin Explorer y confirmar que `Shell_TrayWnd` desaparece tras registrar el hotkey de recuperación, que no queda ningún `explorer.exe` en la sesión y que ambas condiciones permanecen estables durante 2 segundos. Si Explorer no termina tras los cuatro intentos, TenchyShell aborta con un mensaje recuperable; no se termina ningún proceso a la fuerza.
-- [ ] Confirmar que el modo no cambia Winlogon ni mata automáticamente una nueva instancia de Explorer iniciada por Windows; la recuperación sigue siendo manual mediante el hotkey.
-- [ ] No considerar válido el inicio si queda un proceso residual: comprobar en el Administrador de tareas que no existe ningún `explorer.exe` antes de probar los módulos.
-- [ ] Probar launcher, terminal, Yazi, navegador y cierre de ventana.
+- [ ] Iniciar el perfil sin Explorer. Confirmar en consola/log que el registro efectivo del hotkey de recuperación precede a la solicitud de salida. Verificar que el splash muestra el progreso, responde durante la espera y se cierra al terminar o abortar el arranque.
+- [ ] Provocar un fallo de registro del hotkey obligatorio de recuperación en un entorno controlado y comprobar que Explorer conserva su sesión.
+- [ ] Confirmar que desaparecen la bandeja, el escritorio del shell y los procesos `explorer.exe` de la sesión durante 2 segundos antes de iniciar los módulos. Comprobar también el caso de Explorer previamente ausente.
+- [ ] Si queda un proceso residual, verificar que el perfil predeterminado aborta con un diagnóstico observable sin solicitar su terminación forzada.
+- [ ] Comprobar que varios procesos, una identidad ambigua o el relanzamiento de Explorer impiden iniciar la sesión sin Explorer y que se conserva la ruta de recuperación. Confirmar que Winlogon permanece intacto.
+- [ ] Pulsar `Ctrl+Alt+Shift+E` y `Ctrl+C` por separado durante la transición. Confirmar cancelación, ausencia de nuevos intentos de cierre y un resultado de recuperación observable.
+- [ ] Comprobar que, tras una salida parcial de Explorer o un fallo de arranque, la recuperación verifica el retorno del escritorio y la barra antes de declarar la sesión restaurada. Si persiste un proceso residual, comprobar el mensaje y usar el Administrador de tareas.
+- [ ] Confirmar que el arranque exitoso utiliza el área completa del monitor y que el retorno de Explorer restaura el uso del área normal de trabajo.
+- [ ] Probar launcher, terminal, gestor de archivos configurado, navegador y cierre de ventana.
 - [ ] Pulsar `Ctrl+Alt+Shift+E` y comprobar que Explorer vuelve a iniciarse.
 - [ ] Pulsar `Ctrl+Alt+T`; confirmar que no inicia Explorer, muestra la bandeja propia y se cierra con `Escape`.
-- [ ] Con dos distribuciones ya habilitadas, abrir `Idioma` desde la bandeja, cambiar la selección y escribir en Notepad o WezTerm; comprobar que funciona sin Explorer y que `Ctrl+Alt+Shift+E` sigue recuperándolo.
+- [ ] Con dos distribuciones ya habilitadas, abrir `Idioma` desde la bandeja, cambiar la selección y escribir en Notepad o Windows Terminal; comprobar que funciona sin Explorer y que `Ctrl+Alt+Shift+E` sigue recuperándolo.
 - [ ] Cerrar TenchyShell con `Ctrl+C` y restaurar la sesión normal.
+
+### Probar el cierre forzado opcional
+
+Realizar esta validación al iniciar sesión en una VM o usuario secundario
+con todos los datos guardados. Consultar [Operación segura](OPERATIONS.md)
+para comprender las condiciones y el riesgo de interrumpir operaciones
+pendientes de Explorer.
+
+```powershell
+dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer --force-explorer-residual config/TenchyShell.without-explorer.example.toml
+```
+
+- [ ] Reproducir un Explorer residual tras el cierre cooperativo. Confirmar que se identifica al proceso original, se verifica la ausencia de superficies y ventanas de aplicación y se solicita una única terminación tras agotar la espera.
+- [ ] Comprobar que la salida real del proceso y la ausencia estable de Explorer preceden al arranque. Registrar los tiempos, estado, PID y resultado de cada fase.
+- [ ] Comprobar que un proceso previamente residual de identidad desconocida, una ventana de aplicación visible, el relanzamiento, un proceso adicional, la identidad inconclusa, un acceso denegado o la cancelación impiden el cierre forzado.
+- [ ] Verificar que un fallo de terminación o de comprobación posterior aborta el arranque y permite recuperar la sesión. Confirmar las vías de recuperación independientes y el estado de otras sesiones.
+- [ ] Confirmar que `--force-explorer-residual` requiere `--without-explorer`, y que su combinación con `--automated-benchmark` se rechaza antes de modificar la sesión.
 
 ## Hito 0.8.4 — Diagnóstico comparativo MSIX/UWP
 
@@ -174,7 +196,7 @@ dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --session res
 - Otros `Win+…` pueden ser reservados por Windows o por aplicaciones instaladas; TenchyShell informa cada conflicto en consola y log.
 - TenchyShell no reemplaza permanentemente el shell de Winlogon ni ofrece una taskbar completa; la bandeja propia no captura iconos privados de Explorer.
 - El catálogo de aplicaciones se limita al Menú Inicio y `shell:AppsFolder`; no busca ejecutables en todo el disco.
-- La ejecución `!comando` abre PowerShell en WezTerm después de confirmar dentro del launcher.
+- La ejecución `!comando` abre PowerShell en Windows Terminal después de confirmar dentro del launcher.
 ## Hito 0.4 — Panel informativo
 
 Con TenchyShell ejecutándose y Explorer disponible:
@@ -195,7 +217,7 @@ Repite la comprobación en una VM o usuario secundario con el perfil `config/Ten
 
 Con TenchyShell ejecutándose y una configuración con `[layout]` habilitado:
 
-1. Abre Notepad y WezTerm.
+1. Abre Notepad y Windows Terminal.
 2. Pulsa `Ctrl+Win+1`; la ventana activa debe ocupar la mitad izquierda.
 3. Pulsa `Ctrl+Win+2`; la ventana activa debe ocupar la mitad derecha.
 4. Maximiza una ventana y repite el paso anterior; debe restaurarse y colocarse.
@@ -206,7 +228,7 @@ Con TenchyShell ejecutándose y una configuración con `[layout]` habilitado:
 
 Con TenchyShell ejecutándose y `[layout].enabled = true`:
 
-1. Abre Notepad o WezTerm y realiza un arrastre normal; el overlay no debe aparecer.
+1. Abre Notepad o Windows Terminal y realiza un arrastre normal; el overlay no debe aparecer.
 2. Mantén `Ctrl+Shift`, pulsa el botón izquierdo sobre la ventana y arrástrala; debe aparecer el overlay sin robar el foco.
 3. Mueve el cursor entre las zonas; solo la zona bajo el cursor debe resaltarse.
 4. Suelta sobre una zona; la ventana debe restaurarse si estaba maximizada y ocupar esa zona.
@@ -244,3 +266,20 @@ Con dos monitores conectados y `[layout]` habilitado:
 6. Inicia la publicación Release, prueba hotkeys, launcher, panel y layout, y ciérrala con `Ctrl+C`.
 7. Confirma en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log` que se liberaron hotkeys, hooks y recursos Win32.
 8. Repite el cierre con Explorer activo y en una VM o usuario secundario sin Explorer.
+
+## Interceptación opcional de hotkeys en conflicto
+
+- [ ] En Windows 11 Pro y LTSC, reserva un atajo opcional con otra aplicación. Con `override_conflicts = false`, confirma el error 1409 y el aviso de inicio.
+- [ ] Activa la opción y repite. Comprueba el log de interceptación, la acción, las repeticiones y la liberación de la tecla. Verifica que otros atajos y la escritura normal funcionan.
+- [ ] Reserva Ctrl+Win+1..9 para acciones de zona. Con la opción activa y error 1409, comprueba el despacho de cada zona, las repeticiones y la liberación. Verifica que acciones ajenas a zonas, cero, teclado numérico y modificadores adicionales no reciben esta excepción.
+- [ ] Comprueba un atajo libre con la opción activa. Debe figurar como registrado mediante `RegisterHotKey`.
+- [ ] Comprueba conflictos internos, Alt+Tab, AltGr y la recuperación de Explorer. Verifica que los atajos protegidos siguen disponibles y que no aparecen teclas recibidas en los logs.
+- [ ] Reserva un atajo opcional Win+1 u otro Win permitido y activa la interceptación. Prueba Win izquierdo y derecho, mantén la tecla principal para comprobar las repeticiones y suelta Win. Confirma que la acción se ejecuta una vez y que Inicio no aparece. Repite con Alt y Shift, y comprueba que pulsar Win solo conserva su comportamiento. La máscara sintética puede fallar por UIPI ante diferencias de integridad. Comprueba que la acción sigue funcionando en ese caso. Cierra con Ctrl+C y confirma que la aplicación que reservaba el atajo vuelve a recibirlo.
+- [ ] Repite con el selector de ventanas deshabilitado y con Explorer disponible antes de probar una sesión sin Explorer en un entorno controlado.
+
+## Recursos de capturas con benchmark opt-in
+
+- [ ] En Windows 11 Pro y LTSC, activa `[benchmark].enabled` y realiza una captura completa y otra de región. Comprueba un evento `before` y uno `after` por operación aceptada en la telemetría live.
+- [ ] Cancela una selección con Escape, intenta repetir el atajo durante una captura y cierra el shell con una selección abierta. Comprueba resultados `cancelled` y `shutdown`, sin eventos para solicitudes rechazadas.
+- [ ] Prueba el portapapeles ocupado y una carpeta de destino no disponible. Comprueba el resultado `partial` cuando solo un destino funciona y `error` cuando ninguno funciona. Verifica que el flujo de entrega sigue operativo.
+- [ ] Comprueba que los eventos no incluyen rutas, píxeles, HWND ni contenido del portapapeles. Repite con el benchmark deshabilitado y confirma que no se emiten estos eventos.
