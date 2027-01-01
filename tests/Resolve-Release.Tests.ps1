@@ -26,14 +26,14 @@ Describe 'Release recovery evidence' {
                 Head = $head
                 Master = $head
                 RepositoryId = '42'
-                FailedRunId = '123'
+                FailedRunId = '53093124100'
                 CurrentRun = @{
                     repository = @{ id = 42 }; head_repository = @{ id = 42 }
                     path = '.github/workflows/release.yml'; workflow_id = 55
                     event = 'workflow_dispatch'; head_branch = 'master'; head_sha = $head; run_attempt = 1
                 }
                 FailedRun = @{
-                    id = 123; repository = @{ id = 42 }; head_repository = @{ id = 42 }
+                    id = 53093124100; repository = @{ id = 42 }; head_repository = @{ id = 42 }
                     path = '.github/workflows/release.yml'; workflow_id = 55
                     event = 'push'; head_branch = 'master'; head_sha = $original
                     status = 'completed'; conclusion = 'failure'
@@ -48,6 +48,7 @@ Describe 'Release recovery evidence' {
 
     It 'accepts an eligible failed promotion and infrastructure-only correction' {
         $evidence = New-RecoveryEvidence
+        $evidence.ChangedFiles += @('tests/TenchyShell.App.Tests/SystemTrayScriptRunnerTests.cs', 'tests/TenchyShell.App.Tests/LocalApiServerTests.cs')
         { Assert-RecoveryEvidence @evidence } | Should -Not -Throw
     }
 
@@ -63,6 +64,10 @@ Describe 'Release recovery evidence' {
         { Assert-RecoveryEvidence @evidence } | Should -Throw
         $evidence = New-RecoveryEvidence
         $evidence.CurrentRun.run_attempt = 2
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.FailedRunId = '53094970622'
+        $evidence.FailedRun.id = 53094970622
         { Assert-RecoveryEvidence @evidence } | Should -Throw
     }
 
@@ -99,6 +104,8 @@ Describe 'Release recovery evidence' {
         { Assert-RecoveryEvidence @evidence } | Should -Throw
         $evidence = New-RecoveryEvidence
         $evidence.ChangedFiles = @('src/TenchyShell.Core/ProductInfo.cs')
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence.ChangedFiles = @('tests/TenchyShell.App.Tests/OtherTests.cs')
         { Assert-RecoveryEvidence @evidence } | Should -Throw
         $evidence.ChangedFiles = @()
         { Assert-RecoveryEvidence @evidence } | Should -Throw

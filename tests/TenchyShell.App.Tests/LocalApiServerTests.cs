@@ -279,11 +279,13 @@ public sealed class LocalApiServerTests
     [Fact]
     public async Task TuiClientUsesSameSessionEndpointAndClearsCancelledPendingRequests()
     {
-        using var server = new LocalApiServer(new TestStateProvider(), new TestLogger(), pipeName: pipeName);
+        var logger = new TestLogger();
+        using var server = new LocalApiServer(new TestStateProvider(), logger, pipeName: pipeName);
         server.Start();
         await using var client = new NamedPipeLocalApiClient(pipeName);
         await client.ConnectAsync();
-        Assert.Equal(LocalApiClientState.Connected, client.State);
+        Assert.True(client.State == LocalApiClientState.Connected,
+            $"Estado: {client.State}. Categoría del error: {ClassifyClientError(client.Error)}. Errores del servidor: {logger.Errors.Count}.");
 
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
@@ -292,6 +294,26 @@ public sealed class LocalApiServerTests
 
         await client.SubscribeAsync();
         Assert.NotNull(client.Snapshot);
+    }
+
+    private static string ClassifyClientError(string? error) => error switch
+    {
+        null or "" => "None",
+        "Conexión cancelada." => "Cancelled",
+        "La API local pertenece a otra sesión o no pudo verificarse." => "SessionVerification",
+        "El servidor cerró la conexión." => "ServerClosed",
+        _ => "Unknown"
+    };
+
+    [Theory]
+    [InlineData(null, "None")]
+    [InlineData("Conexión cancelada.", "Cancelled")]
+    [InlineData("La API local pertenece a otra sesión o no pudo verificarse.", "SessionVerification")]
+    [InlineData("El servidor cerró la conexión.", "ServerClosed")]
+    [InlineData("untrusted message with private data", "Unknown")]
+    public void ClientErrorCategoryDoesNotExposeUnrecognizedMessages(string? error, string expected)
+    {
+        Assert.Equal(expected, ClassifyClientError(error));
     }
 
     [Fact]

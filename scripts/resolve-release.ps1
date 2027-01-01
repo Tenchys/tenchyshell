@@ -83,7 +83,7 @@ function Assert-RecoveryEvidence {
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $ChangedFiles
     )
     if ($ApprovedSha -cnotmatch '\A[0-9a-f]{40}\z' -or $Head -cne $ApprovedSha -or $Master -cne $Head -or
-        $RepositoryId -cnotmatch '\A[0-9]+\z' -or $FailedRunId -cnotmatch '\A[1-9][0-9]*\z') {
+        $RepositoryId -cnotmatch '\A[0-9]+\z' -or $FailedRunId -cne '53093124100') {
         throw 'El SHA aprobado, HEAD, master o el ID de recuperación no son válidos.'
     }
     if ([string]$CurrentRun.repository.id -cne $RepositoryId -or
@@ -107,7 +107,8 @@ function Assert-RecoveryEvidence {
         throw 'Ambos commits deben proceder de PR de testing a master en este repositorio.'
     }
     $allowed = @('.github/workflows/release.yml', 'scripts/resolve-release.ps1', 'tests/Resolve-Release.Tests.ps1',
-        'docs/OPERATIONS.md', 'docs/INSTALLATION.md')
+        'docs/OPERATIONS.md', 'docs/INSTALLATION.md', 'tests/TenchyShell.App.Tests/SystemTrayScriptRunnerTests.cs',
+        'tests/TenchyShell.App.Tests/LocalApiServerTests.cs')
     if ($ChangedFiles.Count -eq 0 -or @($ChangedFiles | Where-Object { $_ -cnotin $allowed }).Count -ne 0) {
         throw 'La recuperación solo admite cambios de infraestructura de release.'
     }
