@@ -62,6 +62,7 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
 
         try
         {
+            executionToken.ThrowIfCancellationRequested();
             contained = ContainedProcess.Start(startInfo);
             var process = contained.Process;
 

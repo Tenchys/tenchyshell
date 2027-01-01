@@ -7,6 +7,23 @@ namespace TenchyShell.App.Tests;
 public sealed class SystemTrayScriptRunnerTests
 {
     [Fact]
+    public async Task RunAsyncDoesNotStartAProcessWhenAlreadyCancelled()
+    {
+        var markerName = Guid.NewGuid().ToString("N") + ".started";
+        var marker = Path.Combine(Environment.CurrentDirectory, markerName);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        try
+        {
+            var result = await RunCommandAsync($"echo started > {markerName}", cancellation.Token, 30000);
+            Assert.False(result.Succeeded);
+            Assert.Equal(SystemTrayScriptExecutionOutcome.Cancelled, result.Outcome);
+            Assert.False(File.Exists(marker));
+        }
+        finally { File.Delete(marker); }
+    }
+
+    [Fact]
     public async Task RunAsyncReturnsScriptStderrForANonZeroExitCode()
     {
         var result = await RunCommandAsync("echo controlled-error 1>&2 & exit /b 7");
@@ -21,7 +38,8 @@ public sealed class SystemTrayScriptRunnerTests
     {
         var block = new string('x', 1024);
         var result = await RunCommandAsync(
-            $"(for /L %i in (1,1,40) do @echo {block}) & (for /L %i in (1,1,40) do @echo {block} 1>&2)");
+            $"(for /L %i in (1,1,40) do @echo {block}) & (for /L %i in (1,1,40) do @echo {block} 1>&2)",
+            timeoutMilliseconds: 30000);
 
         Assert.False(result.Succeeded);
         Assert.Equal("La salida JSON del script supera 32 KiB.", result.Error);
