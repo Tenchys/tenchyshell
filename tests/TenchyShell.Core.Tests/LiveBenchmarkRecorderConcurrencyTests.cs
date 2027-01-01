@@ -12,6 +12,45 @@ namespace TenchyShell.Core.Tests;
 public sealed class LiveBenchmarkRecorderConcurrencyTests
 {
     [Fact]
+    public void ExternalLockDeadlineStartsAfterLocalLockIsAcquired()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var directory = Path.Combine(Path.GetTempPath(), "tenchy-live-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var logger = new CapturingLogger();
+        var lockPath = Path.GetFullPath(Path.Combine(directory, ".live-writer.lock"));
+        var locks = (ConcurrentDictionary<string, object>)typeof(LiveBenchmarkRecorder)
+            .GetField("fileWriteLocks", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+        var localLock = locks.GetOrAdd(lockPath, _ => new object());
+        var recorder = new LiveBenchmarkRecorder(Configuration(), logger, directory);
+        using var started = new ManualResetEventSlim();
+        var worker = new Thread(() => { started.Set(); recorder.Record("after_wait"); });
+        try
+        {
+            using var external = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            lock (localLock)
+            {
+                worker.Start();
+                Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+                Assert.True(SpinWait.SpinUntil(() => (worker.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)));
+                Thread.Sleep(100);
+            }
+            Thread.Sleep(10);
+            external.Dispose();
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
+            Assert.Empty(logger.Errors);
+            Assert.Contains("after_wait", File.ReadAllText(Assert.Single(Directory.GetFiles(directory, "live-*.jsonl"))));
+        }
+        finally
+        {
+            if (worker.IsAlive) worker.Join(TimeSpan.FromSeconds(5));
+            recorder.Dispose();
+            locks.TryRemove(lockPath, out _);
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
     public async Task AnotherProcessHoldingDirectoryLockIsObservedAndWritingResumesAfterExit()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -1,6 +1,10 @@
 using System.IO.Pipes;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using System.Collections.Concurrent;
 using TenchyShell.App;
 using TenchyShell.Core.LocalApi;
@@ -214,6 +218,8 @@ public sealed class LocalApiServerTests
     [Fact]
     public async Task SubscriptionSnapshotPrecedesFollowingUpdate()
     {
+        await WithUserOwnerAsync(async () =>
+        {
         using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         var serving = Task.Run(async () =>
@@ -238,6 +244,7 @@ public sealed class LocalApiServerTests
         await serving;
         Assert.Equal(new[] { 1, 2 }, received);
         Assert.Equal(2, client.Snapshot?.ActiveWorkspace);
+        });
     }
 
     [Fact]
@@ -279,6 +286,8 @@ public sealed class LocalApiServerTests
     [Fact]
     public async Task TuiClientUsesSameSessionEndpointAndClearsCancelledPendingRequests()
     {
+        await WithUserOwnerAsync(async () =>
+        {
         var logger = new TestLogger();
         using var server = new LocalApiServer(new TestStateProvider(), logger, pipeName: pipeName);
         server.Start();
@@ -294,7 +303,99 @@ public sealed class LocalApiServerTests
 
         await client.SubscribeAsync();
         Assert.NotNull(client.Snapshot);
+        });
     }
+
+    [Fact]
+    public async Task DuplicateTokenKeepsUserAndRestoresIdentity()
+    {
+        using var original = WindowsIdentity.GetCurrent();
+        var invoked = false;
+        await WithUserOwnerAsync(() =>
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            Assert.Equal(original.User, current.User);
+            Assert.Equal(current.User, current.Owner);
+            invoked = true;
+            return Task.CompletedTask;
+        }, forceDuplicate: true);
+        Assert.True(invoked);
+        VerifyRestored(original.User, original.Owner);
+    }
+
+    private static async Task WithUserOwnerAsync(Func<Task> action, bool forceDuplicate = false)
+    {
+        using var original = WindowsIdentity.GetCurrent();
+        var user = original.User ?? throw new InvalidOperationException("Token sin usuario.");
+        var owner = original.Owner;
+        if (!forceDuplicate && Equals(user, owner))
+        {
+            try { await action(); }
+            finally { VerifyRestored(user, owner); }
+            return;
+        }
+        if (!DuplicateTokenEx(original.AccessToken, 0x008E, IntPtr.Zero, 2, 2, out var duplicate))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (duplicate)
+        {
+            if (GetTokenSession(original.AccessToken) != GetTokenSession(duplicate))
+                throw new InvalidOperationException("La sesión del token de prueba cambió.");
+            var sid = new byte[user.BinaryLength];
+            user.GetBinaryForm(sid, 0);
+            var memory = Marshal.AllocHGlobal(sid.Length);
+            try
+            {
+                Marshal.Copy(sid, 0, memory, sid.Length);
+                var tokenOwner = new TokenOwner { Owner = memory };
+                if (!SetTokenInformation(duplicate, 4, ref tokenOwner, IntPtr.Size))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                await WindowsIdentity.RunImpersonatedAsync(duplicate, async () =>
+                {
+                    using var current = WindowsIdentity.GetCurrent();
+                    if (!Equals(user, current.User) || !Equals(user, current.Owner))
+                        throw new InvalidOperationException("No se pudo verificar el token de prueba.");
+                    await action();
+                });
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(memory);
+                VerifyRestored(user, owner);
+            }
+        }
+    }
+
+    private static void VerifyRestored(SecurityIdentifier? user, SecurityIdentifier? owner)
+    {
+        using var restored = WindowsIdentity.GetCurrent();
+        if (!Equals(user, restored.User) || !Equals(owner, restored.Owner))
+            throw new InvalidOperationException("No se pudo verificar la restauración de identidad.");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenOwner { public IntPtr Owner; }
+
+    private static int GetTokenSession(SafeAccessTokenHandle token)
+    {
+        if (!GetTokenInformation(token, 12, out var session, sizeof(int), out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return session;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass,
+        out int information, int length, out int returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateTokenEx(SafeAccessTokenHandle existing, uint access, IntPtr attributes,
+        int impersonationLevel, int tokenType, out SafeAccessTokenHandle duplicate);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetTokenInformation(SafeAccessTokenHandle token, int informationClass,
+        ref TokenOwner information, int length);
 
     private static string ClassifyClientError(string? error) => error switch
     {
