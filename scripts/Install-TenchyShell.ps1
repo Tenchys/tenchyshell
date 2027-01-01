@@ -148,13 +148,112 @@ function Remove-PrivateInstallDirectory([string]$Path, [string]$ExpectedParent) 
     Remove-Item -LiteralPath $directory.FullName -Recurse -Force -Confirm:$false
 }
 
+function Assert-OrdinaryInstallPath([string]$Path) {
+    # Rechazar enlaces en los ancestros evita que una ruta normalizada salga
+    # del árbol esperado al copiar o renombrar.
+    $current = $Path
+    while (-not [string]::IsNullOrEmpty($current)) {
+        if (Test-Path -LiteralPath $current) {
+            $entry = Get-Item -LiteralPath $current -Force
+            if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "La ruta '$current' no es un directorio ordinario."
+            }
+        }
+        $parentPath = [IO.Path]::GetDirectoryName($current)
+        if ($parentPath -eq $current) { break }
+        $current = $parentPath
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    $directories = [Collections.Generic.Stack[string]]::new()
+    $directories.Push($Path)
+    while ($directories.Count -gt 0) {
+        foreach ($entry in Get-ChildItem -LiteralPath $directories.Pop() -Force) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "No se admiten enlaces en la instalación: '$($entry.FullName)'."
+            }
+            if ($entry.PSIsContainer) { $directories.Push($entry.FullName) }
+        }
+    }
+}
+
+function Get-PhysicalInstallPath([string]$Path) {
+    # Resolver también unidades SUBST y unidades de red mediante el identificador
+    # del directorio existente. Los segmentos aún inexistentes se agregan después.
+    if (-not ('TenchyShellInstallPathNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class TenchyShellInstallPathNative {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+    public static string Resolve(string path) {
+        using (SafeFileHandle handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int capacity = 512;
+            while (capacity <= 32768) {
+                StringBuilder result = new StringBuilder(capacity);
+                uint length = GetFinalPathNameByHandleW(handle, result, (uint)capacity, 0);
+                if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (length < capacity) return result.ToString();
+                capacity = checked((int)length + 1);
+            }
+            throw new System.IO.IOException("La ruta física excede el límite permitido.");
+        }
+    }
+}
+'@
+    }
+    $missing = [Collections.Generic.Stack[string]]::new()
+    $existing = [IO.Path]::GetFullPath($Path)
+    while (-not (Test-Path -LiteralPath $existing -PathType Container)) {
+        $name = [IO.Path]::GetFileName($existing.TrimEnd([char[]]@('\', '/')))
+        $parentPath = [IO.Path]::GetDirectoryName($existing.TrimEnd([char[]]@('\', '/')))
+        if ([string]::IsNullOrEmpty($name) -or [string]::IsNullOrEmpty($parentPath) -or $parentPath -eq $existing) {
+            throw "No se pudo resolver la ruta física de '$Path'."
+        }
+        $missing.Push($name)
+        $existing = $parentPath
+    }
+    $resolved = [TenchyShellInstallPathNative]::Resolve($existing)
+    if ($resolved.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $resolved = '\\' + $resolved.Substring(8)
+    } elseif ($resolved.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $resolved = $resolved.Substring(4)
+    }
+    while ($missing.Count -gt 0) { $resolved = [IO.Path]::Combine($resolved, $missing.Pop()) }
+    return [IO.Path]::GetFullPath($resolved)
+}
+
+function Assert-SeparateInstallPaths([string]$Source, [string]$Destination) {
+    $separators = [char[]]@('\', '/')
+    $sourceComparable = $Source.TrimEnd($separators)
+    $destinationComparable = $Destination.TrimEnd($separators)
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    if (-not [string]::Equals($sourceComparable, $destinationComparable, $comparison) -and
+        ($sourceComparable.StartsWith($destinationComparable + [IO.Path]::DirectorySeparatorChar, $comparison) -or
+         $destinationComparable.StartsWith($sourceComparable + [IO.Path]::DirectorySeparatorChar, $comparison))) {
+        throw "El origen y el destino de instalación no pueden estar uno dentro del otro."
+    }
+}
+
 function Install-ReleaseDirectory([string]$Source, [string]$Destination) {
+    $sourcePath = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source))
     $destinationPath = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
     $separators = [char[]]@('\', '/')
     if ($destinationPath.TrimEnd($separators) -eq [IO.Path]::GetPathRoot($destinationPath).TrimEnd($separators)) {
         throw "El destino de instalación no puede ser una raíz del sistema."
     }
     $destinationPath = $destinationPath.TrimEnd($separators)
+    Assert-SeparateInstallPaths $sourcePath $destinationPath
+    Assert-OrdinaryInstallPath $sourcePath
+    Assert-OrdinaryInstallPath $destinationPath
+    Assert-SeparateInstallPaths (Get-PhysicalInstallPath $sourcePath) (Get-PhysicalInstallPath $destinationPath)
     $parent = [IO.Path]::GetDirectoryName($destinationPath)
     if ([string]::IsNullOrWhiteSpace($parent)) { throw "El destino de instalación no puede ser una raíz del sistema." }
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -179,7 +278,7 @@ function Install-ReleaseDirectory([string]$Source, [string]$Destination) {
                 Copy-Item -LiteralPath $entry.FullName -Destination $stage -Recurse -Force
             }
         }
-        foreach ($entry in Get-ChildItem -LiteralPath $Source -Force) {
+        foreach ($entry in Get-ChildItem -LiteralPath $sourcePath -Force) {
             Copy-Item -LiteralPath $entry.FullName -Destination $stage -Recurse -Force
         }
         foreach ($requiredFile in @("TenchyShell.exe", "TenchyShell.example.toml")) {

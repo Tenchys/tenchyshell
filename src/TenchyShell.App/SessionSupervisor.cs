@@ -13,6 +13,7 @@ internal sealed class SessionSupervisor : IDisposable
     private readonly FileLogger logger = new(logFileName: "supervisor.log");
     private readonly SupervisorState state = new();
     private readonly VisibilityLedger visibility = new();
+    private readonly HashSet<WindowOwnership> uncertainVisibility = new();
     private readonly SemaphoreSlim operations = new(1);
     private readonly ExplorerShellController explorer = new();
     private SupervisorWindow? window;
@@ -189,7 +190,17 @@ internal sealed class SessionSupervisor : IDisposable
                         {
                             if (!visibility.Owns(identity)) return new(false, Visibility: new(VisibilityStage.NotOwned));
                             if (!state.CanMutate(visibilityGeneration)) return new(false, Visibility: new(VisibilityStage.SessionSuspended));
+                            if (uncertainVisibility.Contains(identity))
+                            {
+                                var observedShow = SupervisorPlatform.Visible(identity, out var showFailure);
+                                if (observedShow != true)
+                                    return new(false, Visibility: observedShow is null ? showFailure : new(VisibilityStage.ConfirmationTimeout));
+                                uncertainVisibility.Remove(identity);
+                                visibility.Forget(identity.Handle);
+                                return new(true, Visibility: new(VisibilityStage.Completed));
+                            }
                             var shown = SupervisorPlatform.SetVisible(identity, true);
+                            if (shown.Stage == VisibilityStage.ConfirmationTimeout) uncertainVisibility.Add(identity);
                             if (shown.Success) visibility.Forget(identity.Handle);
                             return new(shown.Success, Visibility: shown);
                         }
@@ -343,30 +354,67 @@ internal sealed class SessionSupervisor : IDisposable
         {
             var generation = state.Generation;
             if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
-            var recovered = true;
-            foreach (var item in visibility.Entries())
-            {
-                if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
-                if (!visibility.Owns(item)) continue;
-                var visible = SupervisorPlatform.Visible(item);
-                if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
-                if (visible == false)
-                {
-                    var result = SupervisorPlatform.SetVisible(item, true);
-                    if (!result.Success)
-                    {
-                        if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
-                        logger.Error($"No se pudo restaurar una ventana administrada. etapa={result.Stage}, Win32={result.Win32Error?.ToString() ?? "sin_codigo"}.");
-                        recovered = false;
-                    }
-                }
-                visibility.Forget(item.Handle);
-            }
+            var recovered = RecoverWindows(state, generation, visibility,
+                item => (SupervisorPlatform.Visible(item, out var failure), failure),
+                SupervisorPlatform.SetVisible,
+                result => logger.Error($"No se pudo restaurar una ventana administrada. etapa={result.Stage}, Win32={result.Win32Error?.ToString() ?? "sin_codigo"}."),
+                () => Thread.Sleep(100), uncertainVisibility);
             if (explorerOwned && state.IsCurrent(SupervisorPhase.Recovering, generation))
                 recovered &= RestoreExplorer(false, generation);
             return recovered;
         }
         finally { operations.Release(); }
+    }
+
+    /// <summary>Conserva obligaciones no verificadas y reintenta una vez mientras siga vigente la generación.</summary>
+    internal static bool RecoverWindows(SupervisorState state, long generation, VisibilityLedger ledger,
+        Func<WindowOwnership, (bool? Visible, VisibilityResult Failure)> observe,
+        Func<WindowOwnership, bool, VisibilityResult> setVisible, Action<VisibilityResult> reportFailure,
+        Action retryDelay, HashSet<WindowOwnership>? uncertain = null)
+    {
+        uncertain ??= new();
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
+            foreach (var item in ledger.Entries())
+            {
+                if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
+                if (!ledger.Owns(item)) continue;
+                var (visible, failure) = observe(item);
+                if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
+                if (!ledger.Owns(item)) continue;
+                if (visible == true || visible is null && failure.Stage == VisibilityStage.IdentityLost)
+                {
+                    uncertain.Remove(item);
+                    ledger.Forget(item.Handle);
+                    continue;
+                }
+                if (visible == false)
+                {
+                    // Una solicitud asíncrona puede seguir en la cola tras el timeout.
+                    if (uncertain.Contains(item))
+                    {
+                        reportFailure(new(VisibilityStage.ConfirmationTimeout));
+                        continue;
+                    }
+                    // SetVisible vuelve a verificar la identidad antes de actuar.
+                    failure = setVisible(item, true);
+                    if (failure.Stage == VisibilityStage.ConfirmationTimeout) uncertain.Add(item);
+                    if (!state.IsCurrent(SupervisorPhase.Recovering, generation)) return false;
+                    if (!ledger.Owns(item)) continue;
+                    if (failure.Success || failure.Stage == VisibilityStage.IdentityLost)
+                    {
+                        uncertain.Remove(item);
+                        ledger.Forget(item.Handle);
+                        continue;
+                    }
+                }
+                reportFailure(failure);
+            }
+            if (ledger.Entries().Length == 0) return true;
+            if (attempt == 0) retryDelay();
+        }
+        return false;
     }
 
     private bool RestoreExplorer(bool explicitRequest, long generation)

@@ -44,6 +44,7 @@ internal sealed class SupervisorChannel : IDisposable
     private readonly Stream stream;
     private readonly Func<SupervisorRequest, Task<SupervisorReply>> handle;
     private readonly BoundedNdjsonReader reader;
+    private readonly TimeSpan frameTimeout;
     private readonly SemaphoreSlim writer = new(1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<SupervisorReply>> pending = new();
     private readonly CancellationTokenSource stop = new();
@@ -51,9 +52,10 @@ internal sealed class SupervisorChannel : IDisposable
     public Task Disconnected => disconnected.Task;
     private long next;
     private int incoming;
-    public SupervisorChannel(Stream stream, Func<SupervisorRequest, Task<SupervisorReply>> handle)
+    public SupervisorChannel(Stream stream, Func<SupervisorRequest, Task<SupervisorReply>> handle, TimeSpan? frameTimeout = null)
     {
         this.stream = stream; this.handle = handle;
+        this.frameTimeout = frameTimeout ?? TimeSpan.FromSeconds(5);
         reader = new(stream, 16384);
         _ = Task.Run(ReadAsync);
     }
@@ -94,7 +96,7 @@ internal sealed class SupervisorChannel : IDisposable
         {
             while (!stop.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(TimeSpan.FromSeconds(65), TimeSpan.FromSeconds(5), stop.Token).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync(null, frameTimeout, stop.Token).ConfigureAwait(false);
                 if (line is null) break;
                 var frame = JsonSerializer.Deserialize<SupervisorFrame>(line);
                 if (frame is null || frame.Version != 1 || frame.Id <= 0) throw new InvalidDataException("Protocolo inválido.");

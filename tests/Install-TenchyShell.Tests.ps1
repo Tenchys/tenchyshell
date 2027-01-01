@@ -252,6 +252,92 @@ Describe "Install-TenchyShell.ps1" {
         @(Get-ChildItem -LiteralPath $TestDrive -Force -Filter ".TenchyShell.*").Count | Should -Be 0
     }
 
+    It "rejects a destination inside the source before creating it" {
+        $nested = Join-Path $release "nested"
+        { & $installer -SourceDirectory $release -InstallDirectory $nested -UserConfigPath $userConfig -SkipDependencies } |
+            Should -Throw '*uno dentro del otro*'
+        Test-Path -LiteralPath $nested | Should -BeFalse
+    }
+
+    It "rejects a source inside the destination after normalizing dot segments" {
+        $outer = Join-Path $TestDrive "outer-$caseId"
+        $inner = Join-Path $outer "release"
+        New-Item -ItemType Directory -Path $outer | Out-Null
+        Copy-Item -LiteralPath $release -Destination $inner -Recurse
+        $destination = Join-Path $inner ".."
+        { & $installer -SourceDirectory $inner -InstallDirectory $destination -UserConfigPath $userConfig -SkipDependencies } |
+            Should -Throw '*uno dentro del otro*'
+        Test-Path -LiteralPath (Join-Path $inner "TenchyShell.exe") | Should -BeTrue
+    }
+
+    It "allows sibling paths with a shared prefix" {
+        $destination = "$release-installed"
+        & $installer -SourceDirectory $release -InstallDirectory $destination -UserConfigPath $userConfig -SkipDependencies
+        Test-Path -LiteralPath (Join-Path $destination "TenchyShell.exe") | Should -BeTrue
+    }
+
+    It "allows installation into the source directory itself" {
+        & $installer -SourceDirectory $release -InstallDirectory $release -UserConfigPath $userConfig -SkipDependencies
+        Test-Path -LiteralPath (Join-Path $release "TenchyShell.exe") | Should -BeTrue
+    }
+
+    It "rejects a junction in the destination ancestry" {
+        $link = Join-Path $TestDrive "link-$caseId"
+        New-Item -ItemType Junction -Path $link -Target $release | Out-Null
+        try {
+            { & $installer -SourceDirectory $release -InstallDirectory (Join-Path $link "nested") -UserConfigPath $userConfig -SkipDependencies } |
+                Should -Throw
+            Test-Path -LiteralPath (Join-Path $release "nested") | Should -BeFalse
+        } finally {
+            [IO.Directory]::Delete($link)
+        }
+    }
+
+    It "rejects junctions inside the release before staging" {
+        $link = Join-Path $release "linked"
+        New-Item -ItemType Junction -Path $link -Target $TestDrive | Out-Null
+        try {
+            { & $installer -SourceDirectory $release -InstallDirectory $installDirectory -UserConfigPath $userConfig -SkipDependencies } |
+                Should -Throw '*enlaces*'
+            Test-Path -LiteralPath $installDirectory | Should -BeFalse
+        } finally {
+            [IO.Directory]::Delete($link)
+        }
+    }
+
+    It "rejects overlapping paths through a SUBST drive" {
+        $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1) })
+        $letter = @('Z','Y','X','W','V','U','T','S','R','Q','P') |
+            Where-Object { $_ -notin $used -and -not (Get-PSDrive -Name $_ -ErrorAction SilentlyContinue) } |
+            Select-Object -First 1
+        if (-not $letter) { Set-ItResult -Skipped -Because 'No hay una letra de unidad libre'; return }
+        $drive = $letter + ':'
+        & subst.exe $drive $TestDrive
+        if ($LASTEXITCODE -ne 0) { throw "No se pudo crear la unidad SUBST de prueba." }
+        $createdPsDrive = $false
+        try {
+            if (-not (Get-PSDrive -Name $letter -ErrorAction SilentlyContinue)) {
+                New-PSDrive -Name $letter -PSProvider FileSystem -Root ($drive + '\') -Scope Local | Out-Null
+                $createdPsDrive = $true
+            }
+            $aliasRelease = Join-Path ($drive + '\') $caseId
+            { & $installer -SourceDirectory $aliasRelease -InstallDirectory (Join-Path $release 'nested') -UserConfigPath $userConfig -SkipDependencies } |
+                Should -Throw '*uno dentro del otro*'
+            $nested = Join-Path $release 'nested'
+            New-Item -ItemType Directory -Path $nested | Out-Null
+            Copy-Item -LiteralPath (Join-Path $release 'TenchyShell.exe') -Destination $nested
+            Copy-Item -LiteralPath (Join-Path $release 'TenchyShell.example.toml') -Destination $nested
+            { & $installer -SourceDirectory $nested -InstallDirectory $aliasRelease -UserConfigPath $userConfig -SkipDependencies } |
+                Should -Throw '*uno dentro del otro*'
+        } finally {
+            if ($createdPsDrive) { Remove-PSDrive -Name $letter -Force }
+            $mapping = (& subst.exe | Out-String)
+            if ($mapping -match ([regex]::Escape($drive + '\: => ' + $TestDrive))) {
+                & subst.exe $drive /D
+            } else { Write-Warning "La unidad SUBST cambió durante la prueba; se conserva para revisión." }
+        }
+    }
+
     It "keeps the original installation when staging cannot read the release" {
         & $installer -SourceDirectory $release -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
         $current = Join-Path $installDirectory "TenchyShell.exe"
