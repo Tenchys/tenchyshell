@@ -3,7 +3,8 @@
 Un monitor físico, una sesión local y compilación Release .NET 10. Registrar
 edición, compilación de Windows, resolución, escala, versión del ejecutable,
 revisión del árbol, perfil efectivo y fecha. Repetir los casos visuales con
-100 % y la escala habitual si difieren. Este plan está pendiente de ejecución.
+100 % y la escala habitual si difieren. La aceptación funcional de uso diario
+se consolida en la matriz siguiente, con sus límites de evidencia.
 
 ## Preparación y registro
 
@@ -58,6 +59,45 @@ las excepciones y los P2 pendientes.
   foco efectivo, liberación satisfactoria del overlay, orden final del canal,
   sondas individuales ni mensajes de consulta y cancelación de Windows.
   Registrar lo observable y dejar pendientes las garantías internas.
+
+## Consolidación de la aceptación diaria
+
+La candidata 0.9.0 se acepta funcionalmente para uso diario en Windows 11
+LTSC, un monitor y Explorer disponible. A15 queda como excepción de evidencia
+aceptada para este alcance, sin repetir la ronda ni asignar PASS al
+solapamiento. La aceptación no certifica cada variante de los procedimientos
+de referencia. Los criterios PASS originales se conservan en los casos.
+Las horas de la matriz son UTC−3. Los registros históricos no incluyen SHA
+del ejecutable y no permiten atribuir todas las observaciones a una revisión
+única. En la sesión reciente se verificó el PDB correspondiente a `01d460f`.
+La suite Release de esa revisión aprobó 609/609 pruebas .NET y 53/53 Pester.
+Los resultados automatizados complementan la observación gráfica.
+
+| Caso | Evidencia y alcance de la aceptación |
+|---|---|
+| A01 | Arranque funcional con Explorer disponible. En la sesión del 01/01 el host fue PID 27980 y el supervisor PID 38972. Se verificó el PDB de `01d460f`. El bloqueo y desbloqueo se observó entre 01:29:24 y 01:35:09. No se infiere la entrega de cada sonda del supervisor. |
+| A02 | El 26/12 a las 03:11 se registró una segunda instancia en una sesión sin Explorer. El usuario confirmó salida 1 para TOML inválido. Se acepta el rechazo funcional con esos alcances. |
+| A03 | Se confirmó el uso diario de los lanzadores configurados. Los registros de lanzamiento apoyan la solicitud; no acreditan por sí solos cada variante de `--launch` ni la disponibilidad de una ventana nueva. |
+| A04 | El 26/12 se observaron solicitudes del launcher para Win32 y MSIX, incluido un timeout de Settings seguido de éxito. Se acepta el lanzamiento funcional; la solicitud y la activación no demuestran por sí solas cada variante de filtrado. |
+| A05 | El 27/12 a las 00:57 se registró foco del selector, con confirmaciones en B. La navegación Alt+Tab se aceptó funcionalmente. La evidencia no cubre todas las combinaciones de ambos Alt ni cada transición rápida. |
+| A06 | La evidencia de confirmación de B complementa la aceptación funcional del selector. No se acreditan por separado la lista vacía, la ventana minimizada y el cierre durante selección. |
+| A07 | El 28/12 entre 02:07:55 y 02:07:59 se registraron traslado al workspace 2, cambio y retorno. El 30/12 a las 18:03 se observaron ciclos entre 3 y 1. Se acepta el flujo de traslado y cambio observado. |
+| A08 | Se acepta la gestión diaria de ventanas dentro del uso observado. No hay evidencia individual suficiente para cada geometría, restricción de foco o ventana especial. |
+| A09 | Los registros contienen 14 inicios de arrastre y uso de zonas 1 y 2. La aceptación cubre el flujo observado del overlay y las zonas. Los inicios registrados no acreditan por sí solos cada cancelación o liberación de recursos. |
+| A10 | Se acepta el acceso diario al panel y a la bandeja. Las solicitudes registradas no acreditan cada variante de red, idioma, ratón y teclado por separado. |
+| A11 | El 27/12 a las 03:27 constan confirmación y cancelación de `ExitShell`. El 28/12 a las 02:44 consta doble confirmación de `Shutdown`. La aceptación cubre la protección funcional observada. |
+| A12 | El 31/12 se registraron cinco pares de copia al portapapeles y guardado PNG. Se acepta la captura repetida. Los registros no sustituyen la inspección de dimensiones y contenido de cada imagen. |
+| A13 | La TUI está deshabilitada en el perfil personal. Queda fuera de la aceptación interactiva de ese perfil. |
+| A14 | Ctrl+C el 27/12 a las 19:02:05 registró cierre del host y supervisor. Los cierres desde el dock del 30/12 a las 11:44:12 y 23:37:07 registraron finalización H/S y `clean=true` en B. Hubo un nuevo arranque a las 11:54. Se acepta el cierre ordenado observado. |
+| A15 | El último arrastre del 27/12 comenzó a las 19:01:42.407 y Ctrl+C se registró 23,52 s después en la misma sesión. No se acredita solapamiento entre arrastre y cierre. Se acepta esta excepción de evidencia para 0.9.0 sin atribuir PASS al solapamiento. Las pruebas automáticas cubren errores de identidad de ventanas como comprobación independiente. |
+| A16 | El 27/12 se registró una omisión de foco `AccessDenied` con `skippedKnownRestriction=true`. Ese registro no acredita un conflicto de hotkey. El manejo funcional de conflictos de atajos se acepta por la observación de uso, sin atribuirle el error de foco. No se acredita por separado el cambio de atajo en una copia del perfil. |
+
+Se conservan dos incidencias anteriores del supervisor, del 30 y 31/12,
+con causa indeterminada. Los cierres limpios observados no resuelven esas
+incidencias ni demuestran todos los órdenes posibles de mensajes de Windows.
+La ronda B sin Explorer y los casos P2 quedan fuera de la aceptación diaria.
+La sesión completa sin Explorer continúa pendiente. Los procedimientos que
+siguen conservan las variantes de prueba y sus criterios originales.
 
 ## Ronda A con Explorer disponible
 

@@ -24,10 +24,20 @@ de este documento.
 
 ## Estado
 
-Investigación completada y correcciones incorporadas al árbol de trabajo.
-La compilación Release más reciente terminó con 0 errores y 0 advertencias,
-y la suite automatizada aprobó 351 pruebas. Continúan pendientes las
-validaciones interactivas y las demás comprobaciones indicadas al final.
+Investigación completada y correcciones incorporadas. Se acepta
+funcionalmente la candidata de uso diario en Windows 11 LTSC con un monitor
+y Explorer disponible, con los límites de evidencia documentados en la
+[matriz A01–A16](01-validacion-usabilidad.md#consolidación-de-la-aceptación-diaria).
+La revisión `01d460f` tiene 609/609 pruebas .NET y 53/53 Pester aprobadas.
+Los registros históricos no identifican la revisión por SHA. El PDB de la
+sesión reciente se verificó contra `01d460f`.
+
+La aceptación no cubre todas las variantes manuales. La TUI está deshabilitada
+en el perfil personal y el solapamiento de A15 no quedó acreditado. Los
+errores de identidad de ventanas tienen cobertura automatizada. Dos incidencias
+anteriores del supervisor, del 30 y 31/12, conservan causa indeterminada.
+La ronda B sin Explorer y las mediciones y variantes P2 siguen fuera de esta
+aceptación. Una sesión completa sin Explorer continúa pendiente.
 
 ## Problema
 
@@ -500,10 +510,12 @@ son automatizadas y no acreditan el comportamiento en una sesión gráfica.
 En ese momento continuaban pendientes A05, A14 y A23. El estado posterior se
 describe a continuación.
 
-### Cambios profundos y última validación
+### Cambios profundos y validación histórica
 
-La compilación Release terminó con 0 errores y 0 advertencias. La suite aprobó
+En esa etapa, la compilación Release terminó con 0 errores y 0 advertencias. La suite aprobó
 351 de 351 pruebas: 200 Core, 77 Win32, 47 Workspaces y 27 App.
+Este resultado histórico queda sustituido por la validación de `01d460f`,
+con 609/609 pruebas .NET y 53/53 Pester.
 
 - A05 incorpora coordinación serializada de operaciones de ventanas, tratamiento
   de operaciones pendientes y restauración durante el cierre. Las pruebas de
@@ -522,8 +534,10 @@ La compilación Release terminó con 0 errores y 0 advertencias. La suite aprob�
   registros mediante `RunId`. Una terminación abrupta puede dejar una línea
   incompleta y el coste de la E/S requiere medición.
 
-Quedan pendientes las pruebas interactivas en Windows 11 Pro y LTSC, Pester 5,
-el empaquetado e instalación MSIX y los benchmarks comparativos en Release.
+En esa etapa quedaban pendientes las pruebas interactivas en Windows 11 Pro
+y LTSC, Pester 5, el empaquetado e instalación MSIX y los benchmarks
+comparativos en Release. Para el alcance actual de la aceptación diaria y
+sus excepciones, consultar la matriz A01–A16 al inicio del documento.
 
 ### Plan de implementación de la revisión posterior
 
