@@ -24,25 +24,104 @@ La [tarea 01](MDS/01.mds) reúne las correcciones de arranque y recuperación, e
 
 ## Instalar un release
 
-El paquete `win-x64` es autocontenido. Para usarlo no necesitas el SDK ni el runtime de .NET. Descarga `Install-TenchyShell.ps1` del release elegido y ejecútalo desde PowerShell, sustituyendo `vX.Y.Z` por el tag disponible:
+El paquete `win-x64` es autocontenido. Para usarlo no necesitas el SDK ni el
+runtime de .NET. Para instalar v0.9.0, descarga el instalador, el ZIP y su
+checksum del [release oficial](https://github.com/Tenchys/tenchyshell/releases/tag/v0.9.0).
+Necesitas GitHub CLI con `gh attestation verify` y los indicadores usados abajo.
+Si GitHub solicita autenticación, inicia sesión con `gh auth login`.
+
+PowerShell puede bloquear un script descargado sin firma Authenticode. Comprueba
+la política efectiva y las políticas por ámbito antes de ejecutar el instalador.
+La atestación de GitHub verifica la procedencia del archivo y es independiente de
+la firma Authenticode. El checksum por sí solo no acredita el origen.
+
+El siguiente bloque descarga los tres archivos en una carpeta nueva, verifica la
+procedencia del ZIP y del script, y comprueba el checksum. Se detiene ante un
+error. Revisa los resultados antes de continuar con la instalación.
 
 ```powershell
-.\Install-TenchyShell.ps1 -ReleaseTag vX.Y.Z
+& {
+    $ErrorActionPreference = 'Stop'
+    $repo = 'Tenchys/tenchyshell'
+    $tag = 'v0.9.0'
+    $commit = '4752e1b27e59b064fddb1aa64dde35b1561bfe2a'
+    $folder = Join-Path $env:TEMP ("TenchyShell-$tag-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $archiveName = "TenchyShell-$tag-win-x64.zip"
+    gh release download $tag --repo $repo --dir $folder --pattern 'Install-TenchyShell.ps1' --pattern $archiveName --pattern "$archiveName.sha256"
+    if ($LASTEXITCODE -ne 0) { throw 'Falló la descarga del release.' }
+    $archive = Join-Path $folder $archiveName
+    $installer = Join-Path $folder 'Install-TenchyShell.ps1'
+    foreach ($asset in @($installer, $archive)) {
+        gh attestation verify $asset --repo $repo --signer-workflow "$repo/.github/workflows/release.yml" --source-ref refs/heads/master --source-digest $commit --deny-self-hosted-runners
+        if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar la procedencia de $asset." }
+    }
+    $hash = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+    if ($hash -notmatch '\A[0-9a-fA-F]{64}\z' -or
+        (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $hash) {
+        throw 'El checksum del ZIP no coincide.'
+    }
+    Get-ExecutionPolicy -List
+    Get-ExecutionPolicy
+    Get-AuthenticodeSignature -LiteralPath $installer | Select-Object Status, StatusMessage
+    Write-Host "Archivos verificados en: $folder"
+}
 ```
 
-El instalador descarga el ZIP y su checksum, verifica el archivo e instala bajo `%LOCALAPPDATA%\TenchyShell\app`. Puede instalar Windows Terminal mediante WinGet si falta y comprueba la ruta habitual de Arke. Requiere red y WinGet para instalar dependencias faltantes. Usa `-SkipDependencies` si las gestionas por tu cuenta o `-WhatIf` para revisar las operaciones previstas.
+Si el bloque falla, no instales. Si una directiva de grupo establece la política,
+o la política efectiva es `AllSigned` o `Restricted`, detente y consulta al
+administrador o la política aplicable. No cambies políticas globales ni uses
+`Bypass` para eludirlas. Con `RemoteSigned`, si está permitido en tu equipo,
+puedes desbloquear únicamente el script ya verificado con `Unblock-File`.
+Reemplaza la ruta del ejemplo por la carpeta mostrada arriba. El siguiente bloque
+vuelve a comprobar la procedencia y el hash antes de desbloquear o instalar.
 
-También puedes descargar el ZIP, el archivo `.sha256` y el instalador, y ejecutar desde la carpeta de descarga:
+Sustituye la ruta y ejecuta el bloque solo después de una verificación exitosa.
 
 ```powershell
-$hash = Get-Content .\TenchyShell-vX.Y.Z-win-x64.zip.sha256
-.\Install-TenchyShell.ps1 -ArchivePath .\TenchyShell-vX.Y.Z-win-x64.zip -ExpectedSha256 $hash
+& {
+    $ErrorActionPreference = 'Stop'
+    $folder = 'C:\ruta\a\la\carpeta\verificada'
+    $repo = 'Tenchys/tenchyshell'
+    $archive = Join-Path $folder 'TenchyShell-v0.9.0-win-x64.zip'
+    $installer = Join-Path $folder 'Install-TenchyShell.ps1'
+    foreach ($asset in @($installer, $archive)) {
+        gh attestation verify $asset --repo $repo --signer-workflow "$repo/.github/workflows/release.yml" --source-ref refs/heads/master --source-digest 4752e1b27e59b064fddb1aa64dde35b1561bfe2a --deny-self-hosted-runners
+        if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar la procedencia de $asset." }
+    }
+    $hash = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+    if ($hash -notmatch '\A[0-9a-fA-F]{64}\z' -or
+        (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $hash) {
+        throw 'El checksum del ZIP no coincide.'
+    }
+    $policies = Get-ExecutionPolicy -List
+    $policies
+    if ($policies | Where-Object { $_.Scope -in @('MachinePolicy', 'UserPolicy') -and $_.ExecutionPolicy -ne 'Undefined' }) {
+        throw 'Hay una directiva de grupo. Consulta al administrador.'
+    }
+    $policy = Get-ExecutionPolicy
+    if ($policy -eq 'RemoteSigned') {
+        # Solo si está permitido desbloquear este archivo verificado.
+        if ((Read-Host '¿Está permitido desbloquear el script verificado? Escribe SI para continuar') -cne 'SI') {
+            throw 'Instalación cancelada.'
+        }
+        Unblock-File -LiteralPath $installer
+    } elseif ($policy -ne 'Unrestricted') {
+        throw "La política $policy requiere revisar la configuración con el administrador."
+    }
+    & $installer -ArchivePath $archive -ExpectedSha256 $hash
+}
 ```
 
-Cierra TenchyShell antes de actualizar. El instalador conserva el TOML y los
-archivos ajenos al release, y sobrescribe los archivos de la aplicación que
-coinciden con los del paquete. Consulta [Instalación](docs/INSTALLATION.md) para
-actualizar o desinstalar.
+El instalador escribe bajo `%LOCALAPPDATA%\TenchyShell\app`. Puede instalar
+Windows Terminal mediante WinGet si falta y comprueba la ruta habitual de Arke.
+Usa `-SkipDependencies` si las gestionas por tu cuenta o `-WhatIf` para revisar
+las operaciones previstas. Cierra TenchyShell antes de actualizar. El instalador
+conserva el TOML y los archivos ajenos al release, y sobrescribe los archivos de
+la aplicación que coinciden con los del paquete. Consulta
+[Instalación](docs/INSTALLATION.md) para actualizar o desinstalar.
+Para otros releases, consulta allí cómo confirmar el commit y la referencia de
+origen correspondientes antes de verificar los archivos.
 
 ## Primer arranque
 
