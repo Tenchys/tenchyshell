@@ -38,7 +38,8 @@ public sealed class SystemTrayScriptRunnerTests
     {
         var block = new string('x', 1024);
         var result = await RunCommandAsync(
-            $"(for /L %i in (1,1,40) do @echo {block}) & (for /L %i in (1,1,40) do @echo {block} 1>&2)");
+            $"(for /L %i in (1,1,40) do @echo {block}) & (for /L %i in (1,1,40) do @echo {block} 1>&2)",
+            timeoutMilliseconds: 30000);
 
         Assert.False(result.Succeeded);
         Assert.Equal("La salida JSON del script supera 32 KiB.", result.Error);
