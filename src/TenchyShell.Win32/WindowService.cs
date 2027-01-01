@@ -8,6 +8,7 @@ public sealed class WindowService : IWindowService
     private readonly IWindowNativeApi nativeApi;
     private readonly uint currentProcessId;
     private readonly DesktopAreaPolicy desktopAreaPolicy;
+    private readonly AsyncLocal<(IntPtr Handle, uint ProcessId)?> capturedWindow = new();
 
     public WindowService(IWindowNativeApi? nativeApi = null, uint? currentProcessId = null, DesktopAreaPolicy? desktopAreaPolicy = null)
     {
@@ -39,6 +40,14 @@ public sealed class WindowService : IWindowService
         }
 
         return WindowCloseResult.Success();
+    }
+
+    public WindowOperationResult ExecuteForCapturedWindow(IntPtr handle, uint processId, Func<WindowOperationResult> operation)
+    {
+        var previous = capturedWindow.Value;
+        capturedWindow.Value = (handle, processId);
+        try { return operation(); }
+        finally { capturedWindow.Value = previous; }
     }
 
     public WindowOperationResult MoveActiveWindow(int deltaX, int deltaY)
@@ -192,6 +201,9 @@ public sealed class WindowService : IWindowService
         var top = Clamp(targetRect.Top, workArea.Top, workArea.Bottom - height);
         var clampedRect = new WindowRect(left, top, left + width, top + height);
 
+        if (nativeApi.IsWindowHung(windowHandle))
+            return WindowOperationResult.Failure("La ventana no responde.");
+
         // ShowWindow devuelve el estado anterior de la ventana, no un indicador fiable de error.
         nativeApi.ShowWindow(windowHandle, NativeMethods.SW_RESTORE);
         return SetWindowPosition(windowHandle, clampedRect);
@@ -204,7 +216,17 @@ public sealed class WindowService : IWindowService
             return WindowOperationResult.Failure(error!);
         }
 
-        return nativeApi.ShowWindow(windowHandle, command)
+        if (nativeApi.IsWindowHung(windowHandle))
+            return WindowOperationResult.Failure("La ventana activa no responde.");
+
+        var processId = nativeApi.GetWindowProcessId(windowHandle);
+        nativeApi.ShowWindow(windowHandle, command);
+        return nativeApi.IsWindow(windowHandle) &&
+            nativeApi.GetWindowProcessId(windowHandle) == processId &&
+            nativeApi.IsWindowVisible(windowHandle) &&
+            (command == NativeMethods.SW_MAXIMIZE
+                ? nativeApi.IsWindowMaximized(windowHandle)
+                : !nativeApi.IsWindowMaximized(windowHandle) && !nativeApi.IsWindowMinimized(windowHandle))
             ? WindowOperationResult.Success()
             : WindowOperationResult.Failure("Windows no permitió cambiar el estado de la ventana activa.");
     }
@@ -217,7 +239,15 @@ public sealed class WindowService : IWindowService
 
     public bool TryGetActiveWindow(out IntPtr windowHandle, out string? error)
     {
-        return TryValidateWindow(nativeApi.GetForegroundWindow(), out windowHandle, out error);
+        var captured = capturedWindow.Value;
+        if (captured is { } identity && (!nativeApi.IsWindow(identity.Handle) ||
+            nativeApi.GetWindowProcessId(identity.Handle) != identity.ProcessId))
+        {
+            windowHandle = IntPtr.Zero;
+            error = "La ventana capturada dejó de ser válida.";
+            return false;
+        }
+        return TryValidateWindow(captured?.Handle ?? nativeApi.GetForegroundWindow(), out windowHandle, out error);
     }
 
     public bool TryGetWindowAtPoint(int x, int y, out IntPtr windowHandle, out string? error)

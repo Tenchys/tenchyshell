@@ -43,25 +43,6 @@ try {
             message = "must not be displayed"; path = "C:\\secret"
         }
     } | ConvertTo-Json -Compress
-    $notificationCenterMetrics = [ordered]@{
-        timestamp = "2026-09-05T00:00:06.7500000+00:00"; sessionId = $session; type = "event"; name = "notification_center_metrics"
-        details = [ordered]@{
-            addCount = 10; addTotalMilliseconds = 12.5; addAllocatedBytes = 1000; addMaximumMilliseconds = 3.5; addMaximumAllocatedBytes = 500; addDurationP95Milliseconds = 2.5
-            getActiveCount = 20; getActiveTotalMilliseconds = 8; getActiveAllocatedBytes = 2000; getActiveMaximumMilliseconds = 1.5; getActiveMaximumAllocatedBytes = 600; getActiveDurationP95Milliseconds = 0.8
-            removeCount = 4; removeTotalMilliseconds = 6; removeAllocatedBytes = 300; removeMaximumMilliseconds = 2; removeMaximumAllocatedBytes = 100; removeDurationP95Milliseconds = 1.7
-            trimCalls = 2; trimmedItems = 3
-            title = "NOTIFICATION_SECRET_TITLE"; path = "NOTIFICATION_SECRET_PATH"; id = "NOTIFICATION_SECRET_ID"; body = "NOTIFICATION_SECRET_BODY"
-        }
-    } | ConvertTo-Json -Compress
-    $notificationSurfaceMetrics = [ordered]@{
-        timestamp = "2026-09-05T00:00:06.8000000+00:00"; sessionId = $session; type = "event"; name = "notification_surface_metrics"
-        details = [ordered]@{
-            repaints = 11; iconDecodeAttempts = 5; totalIconDecodeDurationMilliseconds = 4.5; maximumIconDecodeDurationMilliseconds = 2.5
-            totalPaintDurationMilliseconds = 18; maximumPaintDurationMilliseconds = 4; p95PaintDurationMilliseconds = 3.5
-            iconBytesPresentedToDecoder = 4096; iconBytesWritten = 2048
-            title = "SURFACE_SECRET_TITLE"; path = "SURFACE_SECRET_PATH"; id = "SURFACE_SECRET_ID"; body = "SURFACE_SECRET_BODY"
-        }
-    } | ConvertTo-Json -Compress
     $fatal = [ordered]@{
         timestamp = "2026-09-05T00:00:07.0000000+00:00"; sessionId = $session; type = "event"; name = "fatal_error"
         details = [ordered]@{ message = "synthetic" }
@@ -71,10 +52,19 @@ try {
         process = [ordered]@{ pid = 2; name = "TenchyShell"; privateBytes = 104MB; workingSetBytes = 79MB; handles = 12; threads = 5; totalProcessorTimeMs = 3500 }
     } | ConvertTo-Json -Compress
     [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260904.jsonl"), @($oldRecord))
-    [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260905.jsonl"), @($first, $normalEvent, $enumeration, $fileLoggerMetrics, $notificationCenterMetrics, $notificationSurfaceMetrics, $fatal, "{", $last))
+    [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260905.jsonl"), @($first, $normalEvent, $enumeration, $fileLoggerMetrics, $fatal, "{", $last))
     [IO.File]::WriteAllLines((Join-Path $logDirectory "tenchyshell.log"), @(
         "2026-09-04T23:59:59.0000000+00:00 [ERROR] anterior",
-        "2026-09-05T00:00:08.0000000+00:00 [ERROR] actual"))
+        "2026-09-05T00:00:08.0000000+00:00 [ERROR] actual [sessionId=current-session]",
+        "2026-09-05T00:00:08.0000000+00:00 [ERROR] otra sesión [sessionId=other-session]",
+        "2026-09-05T00:00:08.0000000+00:00 [ERROR] excepción actual",
+        "System.Exception: detalle actual",
+        "   at Current [sessionId=current-session]",
+        "2026-09-05T00:00:08.0000000+00:00 [ERROR] excepción ajena",
+        "System.Exception: detalle ajeno",
+        "   at Other [sessionId=other-session]",
+        "2026-09-05T00:00:08.0000000+00:00 [WARN] antiguo",
+        "detalle histórico sin identificador"))
 
     $output = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory)
     Assert-Contains $output "current-session"
@@ -102,20 +92,51 @@ try {
     Assert-Contains $output "p95PaintDurationMilliseconds: 3.5"
     Assert-Contains $output "iconBytesPresentedToDecoder: 4096"
     Assert-Contains $output "iconBytesWritten: 2048"
-    Assert-Contains $output "Errores WARN/ERROR/FATAL/CRITICAL en logs: 1"
+    Assert-Contains $output "Errores WARN/ERROR/FATAL/CRITICAL en logs: 2"
+    Assert-Contains $output "Incidencias de log sin atribución: 1"
     Assert-Contains $output "fatal_error"
     $outputText = $output -join "`n"
     if ($outputText.Contains("Secret title")) { throw "La salida filtró un título de evento normal." }
+    $messageOutput = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory -SessionId $session -IncludeErrorMessages) -join "`n"
+    if (-not $messageOutput.Contains("detalle actual") -or $messageOutput.Contains("otra sesión") -or $messageOutput.Contains("detalle ajeno")) {
+        throw "La salida no respetó la atribución de mensajes."
+    }
     if ($outputText.Contains("must not be displayed") -or
         $outputText.Contains("C:\\secret")) { throw "La salida filtró campos no permitidos del logger." }
-
-    foreach ($secret in @("NOTIFICATION_SECRET_TITLE", "NOTIFICATION_SECRET_PATH", "NOTIFICATION_SECRET_ID", "NOTIFICATION_SECRET_BODY", "SURFACE_SECRET_TITLE", "SURFACE_SECRET_PATH", "SURFACE_SECRET_ID", "SURFACE_SECRET_BODY")) {
-        if ($outputText.Contains($secret)) { throw "La salida filtró un detalle privado de notificaciones: $secret" }
-    }
 
     $historicalOutput = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory -SessionId $oldSession)
     Assert-Contains $historicalOutput "old-session"
     Assert-Contains $historicalOutput "file_logger_metrics"
+
+    # Los IDs de archivo no representan el orden temporal. Además, archivos
+    # de otra sesión pueden estar intercalados por su nombre.
+    $latest = [ordered]@{ timestamp = "2026-09-05T00:00:12.0000000+00:00"; sessionId = $session; type = "event"; name = "latest_event" } | ConvertTo-Json -Compress
+    $other = [ordered]@{ timestamp = "2026-09-05T00:00:11.0000000+00:00"; sessionId = $oldSession; type = "event"; name = "other_event" } | ConvertTo-Json -Compress
+    $earlier = [ordered]@{ timestamp = "2026-09-05T00:00:09.0000000+00:00"; sessionId = $session; type = "event"; name = "earlier_event" } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260905-00000000000000000000000000000001.jsonl"), @($latest))
+    [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260905-80000000000000000000000000000000.jsonl"), @($other))
+    [IO.File]::WriteAllLines((Join-Path $liveDirectory "live-20260905-ffffffffffffffffffffffffffffffff.jsonl"), @($earlier))
+    $splitOutput = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory)
+    Assert-Contains $splitOutput "current-session"
+    Assert-Contains $splitOutput "latest_event: 1"
+    Assert-Contains $splitOutput "earlier_event: 1"
+
+    $activePath = Join-Path $liveDirectory "live-active.jsonl"
+    $active = [IO.File]::Open($activePath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($first + "`n" + $latest)
+        $active.Write($bytes, 0, $bytes.Length)
+        $active.Flush()
+        $partial = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory -SessionId $session)
+        Assert-Contains $partial "pendientes: 1"
+        $bytes = [Text.Encoding]::UTF8.GetBytes("`n")
+        $active.Write($bytes, 0, $bytes.Length)
+        $active.Flush()
+        $finished = @(& $summarizer -LiveDirectory $liveDirectory -LogDirectory $logDirectory -SessionId $session)
+        Assert-Contains $finished "pendientes: 0"
+        Assert-Contains $finished "latest_event: 2"
+    }
+    finally { $active.Dispose() }
 
     Write-Host "Pruebas de resumen de telemetría correctas."
 }

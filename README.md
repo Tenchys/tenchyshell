@@ -1,430 +1,173 @@
 # TenchyShell
 
-Shell minimalista para Windows 11 Pro, orientado al teclado y diseñado para reducir la dependencia cotidiana de `explorer.exe` sin reemplazar el compositor DWM ni la compatibilidad con aplicaciones Win32.
+> **Aviso sobre el desarrollo**
+> TenchyShell se desarrolla con asistencia de inteligencia artificial. Revisa el
+> código y la documentación y decide si deseas instalarlo en tu equipo. La
+> validación interactiva de 0.9.0 sigue pendiente.
 
-TenchyShell fue desarrollado con asistencia de OpenAI Codex, manteniendo una arquitectura pequeña, nativa y enfocada en la recuperación segura de la sesión.
+Shell modular para Windows 11, orientado al teclado. Reúne el lanzamiento de aplicaciones, los espacios de trabajo y la gestión de ventanas en una sesión ligera. DWM y las aplicaciones Win32 siguen a cargo de Windows. El proyecto conserva una vía explícita para recuperar Explorer.
 
-## Licencia
+## Estado de 0.9.0
 
-TenchyShell se distribuye bajo la licencia [MIT](LICENSE). Las dependencias de
-terceros conservan sus propias licencias.
+La candidata de uso diario se limita a Windows 11 LTSC con un monitor y Explorer disponible. La validación interactiva continúa pendiente. Una sesión completa sin Explorer sigue siendo una meta pendiente. `--without-explorer` permite probar la transición únicamente en una VM o con un usuario secundario.
 
-## Estado actual
+La [tarea 01](MDS/01.mds) reúne las correcciones de arranque y recuperación, el selector de ventanas con Alt+Tab, las capturas propias, el cierre ordenado y el supervisor de sesión. El supervisor se ejecuta como auxiliar del mismo programa, vigila el loop y coordina la recuperación de cambios propios. Sus límites y las pruebas pendientes se describen en [Operación segura](docs/OPERATIONS.md) y [Pruebas manuales](docs/MANUAL_TESTING.md). No se declara una mejora de rendimiento medida.
 
-TenchyShell 0.8.9 consolida el producto bajo su identidad actual. Incluye el
-message loop Win32, recuperación explícita de Explorer, launcher, workspaces,
-gestión y layout de ventanas, panel, bandeja propia, red, fondos e idioma de
-teclado. La aplicación mantiene una única instancia compatible con el mutex
-heredado y las consultas de red del dock se ejecutan fuera del message loop.
+## Funciones
 
-Las superficies opcionales del dock y del buscador de aplicaciones pueden
-desactivarse independientemente desde `[OPTIONALS]`, sin afectar la bandeja
-propia ni la ruta de recuperación. El inicio interactivo normal muestra un
-splash nativo temporal con el progreso real de preparación; se libera antes de
-la sesión normal y no crea un segundo message loop.
+- Launcher de aplicaciones y ejecución de comandos en el terminal configurado.
+- Nueve workspaces, selector de ventanas del workspace actual y operaciones de movimiento, tamaño, foco y zonas.
+- Panel autoocultable y bandeja propia con acciones de aplicaciones, estado de red, idioma de teclado y sesión. La bandeja muestra integraciones declaradas y datos disponibles mediante APIs públicas.
+- Capturas de región o del escritorio virtual, con copia al portapapeles y guardado PNG en `%LOCALAPPDATA%\TenchyShell\Screenshots` por defecto.
+- Selección de fondos y métodos de entrada ya habilitados por Windows.
+- Splash temporal con progreso de arranque, diagnóstico de atajos y logs. El cierre del shell restaura ventanas y recupera Explorer si el shell solicitó su salida.
 
-## Documentación
+## Instalar un release
 
-La documentación completa para uso, instalación, configuración, arquitectura,
-desarrollo y operación segura está en [docs/README.md](docs/README.md).
-
-## Requisitos
-
-- Windows 11 Pro.
-- .NET SDK 10.0 o posterior compatible con `net10.0`.
-- PowerShell.
-- WezTerm y Yazi para las pruebas de integración.
-
-## Instalación
-
-Cada tag `vX.Y.Z` genera un GitHub Release `win-x64` auto-contenido: no requiere instalar el SDK ni el runtime de .NET. Descarga el asset `Install-TenchyShell.ps1` del release y ejecútalo con el tag:
+El paquete `win-x64` es autocontenido. Para usarlo no necesitas el SDK ni el runtime de .NET. Descarga `Install-TenchyShell.ps1` del release elegido y ejecútalo desde PowerShell, sustituyendo `vX.Y.Z` por el tag disponible:
 
 ```powershell
 .\Install-TenchyShell.ps1 -ReleaseTag vX.Y.Z
 ```
 
-El bootstrapper descarga el ZIP y su archivo `.sha256` del mismo release, valida el checksum y después instala. Como alternativa, puedes descargar los tres assets manualmente y usar el ZIP local:
+El instalador descarga el ZIP y su checksum, verifica el archivo e instala bajo `%LOCALAPPDATA%\TenchyShell\app`. Puede instalar Windows Terminal mediante WinGet si falta y comprueba la ruta habitual de Arke. Requiere red y WinGet para instalar dependencias faltantes. Usa `-SkipDependencies` si las gestionas por tu cuenta o `-WhatIf` para revisar las operaciones previstas.
+
+También puedes descargar el ZIP, el archivo `.sha256` y el instalador, y ejecutar desde la carpeta de descarga:
 
 ```powershell
 $hash = Get-Content .\TenchyShell-vX.Y.Z-win-x64.zip.sha256
 .\Install-TenchyShell.ps1 -ArchivePath .\TenchyShell-vX.Y.Z-win-x64.zip -ExpectedSha256 $hash
 ```
 
-El bootstrapper instala TenchyShell en `%LOCALAPPDATA%\TenchyShell\app`, detecta WezTerm y Yazi e instala los paquetes oficiales de WinGet cuando faltan. Usa `-SkipDependencies` si ya los gestionas manualmente y `-WhatIf` para revisar las operaciones sin escribir ni instalar. Requiere WinGet y red solo para las dependencias faltantes. Repetirlo con un tag nuevo actualiza el binario y conserva la configuración de usuario.
+Cierra TenchyShell antes de actualizar. El instalador conserva el TOML y los
+archivos ajenos al release, y sobrescribe los archivos de la aplicación que
+coinciden con los del paquete. Consulta [Instalación](docs/INSTALLATION.md) para
+actualizar o desinstalar.
 
-La instalación nunca instala un navegador: el perfil inicial usa `msedge.exe`, que puedes cambiar en el TOML.
+## Primer arranque
 
-### Desde el código fuente
-
-Requiere el SDK de .NET 10:
+Comprueba las dependencias antes de iniciar la sesión normal:
 
 ```powershell
-git clone https://github.com/Tenchys/tenchyshell.git
-Set-Location tenchyshell
+& "$env:LOCALAPPDATA\TenchyShell\app\TenchyShell.exe" --check
+& "$env:LOCALAPPDATA\TenchyShell\app\TenchyShell.exe"
+```
+
+El instalador crea `%USERPROFILE%\.config\tenchyshell\config.toml` si no existe. Un TOML pasado como argumento tiene prioridad. `--check` informa dependencias faltantes sin registrar hotkeys y devuelve código 2 si falta alguna.
+
+Los valores incorporados usan Windows Terminal (`wt.exe`), Arke (`%ProgramFiles%/Arke/arke.exe`) y `msedge.exe`. El instalador copia el [TOML de ejemplo](config/TenchyShell.example.toml) si todavía no existe una configuración de usuario. Ese perfil usa `explorer.exe` como gestor de archivos y atajos alternativos para varias acciones. Revisa el TOML instalado y ajusta `[file_manager]`, `[terminal]` y `[applications]` a tus programas. Para usar Arke directamente, configura su ruta y `use_terminal = false`. Yazi puede configurarse mediante el terminal con `use_terminal = true`. Reinicia TenchyShell para aplicar cambios.
+
+## Atajos
+
+Estos son los atajos incorporados. El perfil de ejemplo cambia terminal, archivos,
+navegador y cierre de ventana a `Ctrl+Alt+Enter`, `Ctrl+Alt+E`, `Ctrl+Alt+B` y
+`Ctrl+Alt+Q`, respectivamente.
+Consulta `[hotkeys]` y sus subsecciones para los atajos principales, y
+`[status_panel]`, `[window_switcher]`, `[system_tray]` y `[screenshots]` para los
+del panel, selector, bandeja y capturas.
+
+| Acción | Atajo |
+| --- | --- |
+| Launcher | `Ctrl+Alt+Space` |
+| Terminal | `Win+Enter` |
+| Gestor de archivos | `Win+E` |
+| Navegador | `Win+B` |
+| Solicitar cierre de ventana | `Win+Q` |
+| Recuperar Explorer | `Ctrl+Alt+Shift+E` |
+| Cambiar workspace | `Ctrl+Alt+1..9` |
+| Mover ventana a workspace | `Ctrl+Alt+Shift+1..9` |
+| Colocar ventana en zona | `Ctrl+Win+1..9` |
+| Selector de ventanas | `Alt+Tab` |
+| Bandeja propia | `Ctrl+Alt+T` |
+| Panel | `Ctrl+Alt+S` |
+| Captura de región | `Alt+S` |
+| Captura completa | `Alt+Shift+S` |
+
+En el selector mantén Alt, recorre con Tab o Shift+Tab y suelta Alt para confirmar. Escape cancela. En el launcher escribe para buscar, usa las flechas y pulsa Enter. El dock ofrece **Cerrar TenchyShell** con doble confirmación. `Ctrl+C` también solicita el cierre ordenado.
+
+Windows u otras aplicaciones pueden reservar combinaciones. Los conflictos opcionales se muestran al iniciar y se registran sin detener el shell. La interceptación opcional requiere `[hotkeys].override_conflicts = true` y tiene límites de Windows. Consulta [Uso y configuración](docs/USAGE.md).
+
+## Recuperación y límites
+
+En una sesión normal, `Ctrl+Alt+Shift+E` solicita iniciar Explorer. Si TenchyShell solicitó su salida, el cierre comprueba su recuperación antes de terminar. Si falla, el shell permanece activo para permitir otra recuperación. Conserva una terminal funcional y la vía de recuperación de Windows.
+
+Prueba `--without-explorer` solo en una VM o con un usuario secundario, después de guardar el trabajo. La transición solicita una salida cooperativa y verifica la ausencia del shell. La opción adicional `--force-explorer-residual` puede terminar un proceso residual identificado y tiene riesgo de interrumpir operaciones de archivos. Consulta [Operación segura](docs/OPERATIONS.md) antes de usarla. TenchyShell no modifica Winlogon.
+
+Las ventanas elevadas, protegidas, UWP/WinUI, juegos y ventanas siempre visibles pueden rechazar movimiento, foco u ocultación. Las diferencias de integridad y UIPI pueden limitar operaciones; un error `Win32=5` indica acceso denegado. Mantén el shell con permisos normales y evita elevar aplicaciones cuando sea posible. No se garantiza la gestión de todas las ventanas ni la captura automática de iconos privados de Explorer.
+
+Elevar TenchyShell amplía los privilegios de los procesos que pueda lanzar y
+aumenta el impacto de una configuración o script inseguro. Ejecútalo como usuario
+normal. Si una aplicación necesita elevación, algunas operaciones sobre su ventana
+pueden seguir limitadas por Windows.
+
+Los logs se guardan en `%LOCALAPPDATA%\TenchyShell\logs\`. La telemetría opt-in puede contener títulos y comandos según el perfil. Revisa los datos antes de compartirlos.
+
+## Flujo de ramas y promoción
+
+Las ramas de trabajo siguen la convención `feature/<descripcion>` y se integran
+mediante un pull request a `testing`. Tras validar los cambios en `testing`,
+abre otro pull request de `testing` a `master` para promoverlos. Evita abrir
+pull requests de ramas de trabajo directamente a `master`.
+
+Para iniciar una tarea desde una copia actualizada de `testing`:
+
+```powershell
+git fetch origin
+git switch -c feature/mi-cambio origin/testing
+# Realiza los cambios y crea los commits correspondientes.
+git push -u origin feature/mi-cambio
+gh pr create --base testing --head feature/mi-cambio
+```
+
+Una vez integrado y validado el cambio en `testing`, crea el pull request de
+promoción desde el mismo repositorio:
+
+```powershell
+git fetch origin
+gh pr create --base master --head testing
+```
+
+El workflow `promotion-source-testing` comprueba que un pull request dirigido a
+`master` provenga de `testing` del mismo repositorio. El resultado del check se
+asocia al SHA evaluado por GitHub. Para exigirlo al integrar, configura la
+protección de `master` para requerir el check correspondiente. Los checks pueden
+compartirse entre pull requests con el mismo SHA, y el workflow puede cambiar
+en un pull request. Por ello, este check por sí solo no garantiza el origen
+frente a cambios deliberados o reutilización de un SHA. Revisa también la
+rama de origen y los cambios del workflow antes de integrar.
+
+## Compilar desde el código fuente
+
+Para desarrollo necesitas Windows, PowerShell y el SDK de .NET 10. Desde la raíz del repositorio:
+
+```powershell
 dotnet restore TenchyShell.slnx
 dotnet build TenchyShell.slnx -c Release
-.\scripts\publish.ps1 -Configuration Release
-```
-
-La publicación queda en:
-
-```text
-publish\TenchyShell\Release\win-x64\
-```
-
-Puedes copiar esa carpeta, por ejemplo, a:
-
-```text
-%LOCALAPPDATA%\TenchyShell\
-```
-
-### Ejecutar la instalación publicada
-
-Desde la carpeta publicada:
-
-```powershell
-.\TenchyShell.exe TenchyShell.example.toml
-```
-
-La publicación de release es auto-contenida. Para desarrollo, el SDK de .NET 10 sigue siendo necesario.
-
-No uses `--without-explorer` en la sesión principal. Ese modo debe probarse únicamente en una VM o usuario secundario.
-
-## Comandos de desarrollo
-
-Ejecutar desde la raíz del repositorio:
-
-```powershell
-# Restaurar dependencias
-dotnet restore TenchyShell.slnx
-
-# Compilar todos los proyectos
-dotnet build TenchyShell.slnx
-
-# Ejecutar las pruebas
-dotnet test TenchyShell.slnx
-
-# Ejecutar las pruebas aisladas del bootstrapper (requiere Pester 5 o posterior)
+dotnet test TenchyShell.slnx -c Release
 .\scripts\test-installer.ps1
-
-# Ejecutar la aplicación mínima
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj
-
-# Ejecutar usando un archivo TOML específico
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- config/TenchyShell.example.toml
-
-# Diagnosticar configuración y dependencias sin iniciar el shell
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --check config/TenchyShell.example.toml
-
-# Ejecutar una sesión acotada que se cierra limpiamente (benchmarks/integración)
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --exit-after-seconds 60 config/TenchyShell.example.toml
-
-# Mantener el splash de inicio tras preparar la sesión (capturas manuales)
-# Haz clic sobre el splash para cerrarlo sin detener TenchyShell.
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --keep-splash --without-tui config/TenchyShell.example.toml
-
-# Probar un lanzamiento concreto sin iniciar el message loop
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --launch terminal
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --launch files
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --launch browser
-
-# Acciones de sesión: requieren confirmación explícita y cierran/reinician la sesión real
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --session logout --confirm
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --session shutdown --confirm
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --session restart --confirm
-
-# Publicar el ejecutable para Windows x64
-dotnet publish src/TenchyShell.App/TenchyShell.App.csproj -c Release -r win-x64 --self-contained false
-
-# Publicar en publish/TenchyShell/Debug/win-x64 o publish/TenchyShell/Release/win-x64
-.\scripts\publish.ps1 -Configuration Debug
 .\scripts\publish.ps1 -Configuration Release
 ```
 
-La compilación debe finalizar sin advertencias ni errores. Las pruebas no deben apagar, reiniciar ni cerrar sesión en la máquina.
-
-`--check` comprueba que estén disponibles el terminal, el shell de comandos, Yazi y el navegador configurado. Las ausencias se reportan como advertencias y no impiden el arranque normal; el modo de comprobación termina con código `2` si falta alguna dependencia.
-
-## Configuración TOML y ubicación predeterminada
-
-Al iniciar TenchyShell se abre la TUI integrada dentro del terminal configurado.
-También puede ejecutarse directamente con `TenchyShell.exe --tui <ruta.toml>`;
-`--without-tui` permite iniciar sólo el shell durante diagnóstico o recuperación.
-
-Tras la instalación, la aplicación carga automáticamente la configuración del usuario si se inicia sin argumentos:
-
-```text
-%USERPROFILE%\.config\tenchyshell\config.toml
-```
-
-El instalador crea ese archivo solo si no existe; nunca sobrescribe una configuración existente. También deja los scripts de ejemplo bajo `.config\tenchyshell\scripts` sin reemplazar archivos que ya existan. Una ruta TOML pasada como argumento tiene prioridad. Si no hay archivo en la ruta predeterminada, la aplicación usa los valores incorporados.
-
-En una publicación generada desde este repositorio, el archivo se copia automáticamente a:
-
-```text
-publish\TenchyShell\Release\win-x64\TenchyShell.example.toml
-```
-
-El archivo `TenchyShell.without-explorer.example.toml` es el perfil de prueba sin Explorer. TenchyShell acepta cualquier ruta TOML como primer argumento:
+Las pruebas del instalador requieren Pester 5 o posterior. La publicación queda en `publish\TenchyShell\Release\win-x64\`. Para comprobarla y abrir el perfil de ejemplo:
 
 ```powershell
-.\TenchyShell.exe C:\ruta\TenchyShell.toml
+& .\publish\TenchyShell\Release\win-x64\TenchyShell.exe --check .\publish\TenchyShell\Release\win-x64\TenchyShell.example.toml
+& .\publish\TenchyShell\Release\win-x64\TenchyShell.exe .\publish\TenchyShell\Release\win-x64\TenchyShell.example.toml
 ```
 
-Si no se proporciona una ruta, la aplicación usa los valores incorporados en el código; no modifica ni crea archivos TOML automáticamente. Los comentarios de los archivos de ejemplo describen cada opción, incluidas hotkeys, terminal, panel, zonas y tamaño proporcional de los números del overlay.
+## Documentación
 
-La sección `[OPTIONALS]` controla las superficies adicionales sin cambiar las
-funciones esenciales:
+- [Uso y configuración](docs/USAGE.md) · [Instalación](docs/INSTALLATION.md)
+- [Operación segura](docs/OPERATIONS.md) · [Pruebas manuales](docs/MANUAL_TESTING.md)
+- [Arquitectura](docs/ARCHITECTURE.md) · [Desarrollo](docs/DEVELOPMENT.md)
+- [Rendimiento](docs/PERFORMANCE.md) · [Índice de documentación](docs/README.md)
 
-```toml
-[OPTIONALS]
-dock = true
-application_search = true
-```
+### Asistentes de IA
 
-Ambas opciones están activas por defecto. `dock = false` o
-`[status_panel].enabled = false` evita crear el panel y registrar su hotkey;
-`application_search = false` o `[launcher].enabled = false` evita crear el
-catálogo, la ventana y el hotkey del launcher. Los cambios se aplican al
-siguiente inicio y los valores no booleanos se rechazan antes de iniciar la
-sesión.
+La [guía para asistentes de IA](docs/AI_GUIDE.md) reúne un prompt práctico,
+rutas, configuración segura, diagnóstico y recuperación. Revisa y redacta los
+datos sensibles antes de compartir archivos o logs con un asistente.
 
-## Estructura
+## Licencia
 
-```text
-src/TenchyShell.App          Ciclo de vida y composición de la aplicación
-src/TenchyShell.Core         Dominio independiente de Windows
-src/TenchyShell.Win32        Interoperabilidad nativa encapsulada
-src/TenchyShell.Workspaces   Workspaces y gestión futura de ventanas
-src/TenchyShell.UI           UI futura, inicialmente reservada
-tests/                         Pruebas automatizadas
-config/                        Configuraciones de ejemplo
-logs/                          Marcador de la carpeta de logs de desarrollo
-```
-
-## Configuración y logs
-
-La configuración normal está en [`config/TenchyShell.example.toml`](config/TenchyShell.example.toml) y evita atajos reservados por Windows. Para la prueba aislada sin Explorer usa [`config/TenchyShell.without-explorer.example.toml`](config/TenchyShell.without-explorer.example.toml). La aplicación puede recibir la ruta del archivo TOML como primer argumento; si no se proporciona, utiliza los valores por defecto.
-
-El modo `--launch` inicia un proceso y termina inmediatamente; sirve también para diagnosticar terminal, Yazi y navegador sin registrar hotkeys.
-
-### Migración desde MinimalShell
-
-En el primer inicio, TenchyShell revisa `%LOCALAPPDATA%\MinimalShell` y copia
-únicamente archivos conocidos hacia `%LOCALAPPDATA%\TenchyShell`: perfiles TOML,
-el estado del fondo y el log heredado. La migración es idempotente, no borra el
-origen y no sobrescribe un destino diferente; cualquier conflicto queda en
-consola y en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log`.
-
-Durante la transición, TenchyShell adquiere los mutex de ambos nombres para
-impedir que una versión antigua y una nueva registren hotkeys simultáneamente.
-Los perfiles antiguos también pueden seguir pasándose explícitamente por ruta.
-
-## Rendimiento
-
-El protocolo, las métricas y los criterios para aceptar optimizaciones están en
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md). El orquestador actual guarda cada
-captura `TenchyShell / Idle` en
-`%LOCALAPPDATA%\TenchyShell\benchmarks\diagnostic\<run-id>\` y no versiona esos
-datos porque contienen metadatos de la máquina y de sus procesos. Antes de una
-captura oficial puede verificarse el instrumental con
-`scripts\test-performance.ps1`; si la limpieza de WezTerm/Yazi falla, el JSON
-se conserva como diagnóstico no oficial con el detalle de los procesos
-pendientes.
-
-El esquema v3 identifica el núcleo por PID, muestra por separado `Core` y
-`ShellSession`, excluye y cuantifica al observador PowerShell/CIM. El benchmark
-diagnóstico conserva la telemetría live durante `--automated-benchmark` y copia
-los artefactos por ejecución. Las capturas v2 permanecen
-solo como evidencia histórica y no son línea base válida para el hito 0.8.7.
-
-Para observar un flujo de trabajo real instalado, habilita `[benchmark]` en el
-TOML. Este modo no cierra Explorer ni altera la sesión: crea registros JSONL
-diarios en `%LOCALAPPDATA%\TenchyShell\benchmarks\live\`, conserva 14 días y
-un máximo de 256 MB por defecto. El perfil `detailed` puede guardar títulos de
-ventana y comandos solicitados desde TenchyShell; no guarda decisiones por cada
-ventana enumerada y limita sus agregados al intervalo de muestra. Revisa esos
-archivos antes de compartirlos.
-
-Para obtener un resumen pequeño de la última sesión —sin abrir ni compartir los
-JSONL completos— ejecuta:
-
-```powershell
-.\scripts\summarize-live-telemetry.ps1
-```
-
-El informe muestra deltas de recursos, CPU promedio, cadencia de muestreo,
-agregados de actividad y anomalías de telemetría o logs. Usa
-`-IncludeErrorMessages` sólo si necesitas el texto de los errores locales.
-
-La TUI incluye también **Telemetría** en su menú principal. La vista ejecuta el
-resumen al abrirse y al pulsar `R`; sus resultados se desplazan con las flechas,
-PageUp/PageDown, Home y End.
-
-## Hotkeys
-
-Los valores de `[hotkeys]` en el TOML se registran al iniciar el shell. Las combinaciones repetidas se rechazan antes de entrar en modo operativo; si Windows u otra aplicación ya reservó una combinación opcional, el error queda en consola y en el log, mientras TenchyShell continúa funcionando.
-
-El selector de ventanas usa `Alt+Tab` por defecto y reemplaza el conmutador de Windows mientras TenchyShell está activo: enumera únicamente el workspace actual. Mantén Alt, usa Tab o Shift+Tab para recorrer y suelta Alt para confirmar; Escape cancela. Puedes configurar otro atajo si necesitas conservar el comportamiento nativo.
-
-- `Ctrl+Alt+Enter`: terminal.
-- `Ctrl+Alt+E`: terminal con Yazi.
-- `Ctrl+Alt+Space`: launcher.
-- `Ctrl+Alt+B`: navegador.
-- `Ctrl+Alt+Shift+E`: recuperación, inicia `explorer.exe`.
-- `Ctrl+Alt+1..9`: cambiar al workspace 1..9.
-- `Ctrl+Alt+Shift+1..9`: mover la ventana activa al workspace 1..9.
-- `Ctrl+Win+1..9`: colocar la ventana activa en la zona de layout configurada.
-
-`Win+Q` solicita el cierre normal de la ventana activa. Las aplicaciones pueden mostrar sus propios diálogos de guardado; TenchyShell nunca termina el proceso de forma forzada.
-
-Las teclas de función `F1` a `F24` pueden usarse sin modificadores. Si F12 no está reservado en tu sesión, puedes cambiar el launcher así:
-
-```toml
-[hotkeys]
-launcher = "F12"
-```
-
-Detén cualquier instancia anterior de TenchyShell y vuelve a iniciarla con ese archivo TOML para aplicar el cambio.
-
-Los hotkeys de workspaces se configuran en `[hotkeys.workspaces]` mediante `switch_1` a `switch_9` y `move_1` a `move_9`.
-
-Las operaciones básicas de ventana usan `[hotkeys.window]`: flechas para mover, `resize_grow`/`resize_shrink` para cambiar tamaño, `maximize`, `restore` y `focus`. Las operaciones respetan el área de trabajo del monitor y no terminan procesos.
-
-El layout inicial se define en `[layout]` y usa dos columnas con una fila (`1x2`). Las zonas se expresan con coordenadas normalizadas y las hotkeys se configuran en `[hotkeys.layout]`. El layout selecciona el monitor exacto, `primary` o `*`, y usa el área de trabajo real con DPI por monitor. Durante el arrastre, `Ctrl+Shift` muestra un overlay click-through y permite soltar la ventana en la zona resaltada.
-
-## Funciones principales
-
-- Lanzamiento del terminal configurado, Yazi y navegador.
-- Launcher nativo para buscar aplicaciones instaladas y aplicaciones MSIX.
-- Ejecución de comandos `!comando` en PowerShell interactivo dentro de WezTerm.
-- Workspaces 1..9, cambio de workspace y traslado de ventanas.
-- Movimiento, redimensionamiento, maximización, restauración y foco de ventanas.
-- Layout por zonas con `Ctrl+Win+1..9`.
-- Overlay de arrastre con `Ctrl+Shift` para seleccionar una zona visualmente.
-- Layouts independientes por monitor, coordenadas negativas y DPI por monitor.
-- Panel informativo auto-ocultable con workspace y hora local.
-- Bandeja propia Win32 con `Ctrl+Alt+T`, independiente de Explorer.
-- Cierre cooperativo de la ventana activa.
-- Recuperación mediante `explorer.exe`.
-- Acciones de sesión para cerrar sesión, apagar o reiniciar, siempre con `--confirm`.
-- Diagnóstico de dependencias y logs en `%LOCALAPPDATA%\TenchyShell\logs\`.
-
-El dock propio se organiza en `equipo`, `aplicaciones` y `sesion`; sus acciones
-de sesión requieren confirmación doble. La guía de Yazi es de sólo lectura y
-usa `YAZI_CONFIG_HOME` o `%APPDATA%\yazi\config`, sin ejecutar contenido de
-`keymap.toml`.
-
-La aplicación no reemplaza permanentemente Winlogon, no implementa una taskbar
-completa y no incluye búsqueda web, plugins ni un administrador de archivos
-interno. Su bandeja es propia y solo expone integraciones declaradas.
-
-### Bandeja del sistema
-
-`Ctrl+Alt+T` abre la superficie de bandeja propia de TenchyShell. También puede abrirse haciendo clic sobre el panel izquierdo cuando está visible; el menú aparece desplegado a su derecha. No inicia, enfoca ni usa `explorer.exe`. La superficie ya tiene navegación por teclado y ciclo de vida propio; los iconos de aplicaciones de terceros requieren integración explícita porque Windows no ofrece una API pública para enumerarlos o reubicarlos automáticamente.
-
-Los elementos estáticos y dinámicos se configuran en `[system_tray]`. Un elemento dinámico ejecuta el `command` con sus `arguments` y debe devolver JSON con `text`, `tooltip`, `icon`, `state` y `action`. Consulta `scripts/mouse-battery.example.ps1` como ejemplo; el script puede reemplazarse por uno específico del fabricante del dispositivo.
-
-### Notificaciones
-
-El hito 0.7.10 incorpora un centro de notificaciones de sesión independiente de Explorer. Para mantener el coste nulo en instalaciones normales, `[notifications] enabled` permanece desactivado por defecto. Al habilitarlo, TenchyShell inicia el bridge MSIX opcional en segundo plano y recibe los eventos mediante un pipe local: no hay polling.
-
-El bridge se compila en `src/TenchyShell.NotificationBridge`. Debe empaquetarse, firmarse e instalarse como MSIX con la capacidad `userNotificationListener`; al primer inicio Windows solicita el permiso. Las notificaciones nuevas se muestran hasta seis segundos en la esquina inferior derecha, incluyen el icono de la aplicación cuando Windows lo entrega y permanecen durante la sesión en el elemento `Notificaciones` de la bandeja. Desde allí se pueden descartar, sin activar contenido ni ejecutar acciones de terceros. Consulta la guía completa en [Notificaciones](docs/NOTIFICATIONS.md).
-
-Para validar la superficie antes de empaquetar el bridge, el argumento `--test-notification` genera una única tarjeta local. Solo está permitido cuando `[benchmark] enabled = true` y `[notifications] enabled = true`; no se ejecuta automáticamente ni se incluye fuera de benchmark.
-
-### Idioma de teclado
-
-El elemento `Idioma` de la bandeja muestra el método de entrada activo de la
-ventana que tenía el foco antes de abrirla. Selecciónalo con `Enter` o clic para
-ver los idiomas y distribuciones que Windows ya tiene habilitados; la opción
-activa se marca con `*`. Al elegir otro, TenchyShell solicita el cambio a esa
-ventana y actualiza el estado sin iniciar Explorer ni instalar paquetes de
-idioma.
-
-La sección opcional `[input_language]` permite deshabilitar el elemento,
-cambiar su título, usar `label_format = "short"` (`ES`, `EN`) o `"full"`, y
-definir un `hotkey` para abrir directamente el selector. Algunos IME,
-aplicaciones elevadas, UWP/WinUI o sesiones remotas pueden rechazar o aplicar el
-cambio de forma diferida; el error se registra y la configuración avanzada se
-mantiene en Windows.
-
-Para validar o publicar TenchyShell 0.8.9:
-
-```powershell
-dotnet test TenchyShell.slnx
-.\scripts\publish.ps1 -Configuration Release
-.\publish\TenchyShell\Release\win-x64\TenchyShell.exe --check .\publish\TenchyShell\Release\win-x64\TenchyShell.example.toml
-```
-
-## Panel informativo
-
-El panel opcional se controla con `[OPTIONALS].dock` y está habilitado por
-defecto. También debe estar habilitado en `[status_panel]`:
-
-```toml
-[status_panel]
-enabled = true
-hotkey = "Ctrl+Alt+S"
-width = 220
-height = 96
-edge_zone = 4
-monitor = "primary"
-```
-
-Permanece oculto al iniciar. `Ctrl+Alt+S` lo muestra u oculta de forma persistente; llevar el mouse al borde izquierdo lo muestra temporalmente y se oculta al salir del panel. No recibe foco ni comandos y solo muestra el workspace activo y la hora local.
-
-## Launcher mínimo
-
-El launcher propio se abre con `Ctrl+Alt+Space` por defecto y busca aplicaciones del Menú Inicio y de `shell:AppsFolder`. La búsqueda funciona con el teclado: escribe texto, usa las flechas y presiona `Enter` para lanzar; `Escape` cancela. El hotkey se puede cambiar en `[hotkeys].launcher`; `Win+Space` y `Win+Alt+Space` pueden estar reservados por Windows o PowerToys. Si `[OPTIONALS].application_search = false` o `[launcher].enabled = false`, no se crea.
-
-Para ejecutar un comando en la terminal configurada, escribe `!` seguido del comando y presiona `Enter`:
-
-```text
-!ipconfig
-!git status
-!dotnet build
-```
-
-El comando se ejecuta en una sesión persistente de PowerShell dentro de WezTerm. TenchyShell usa `wezterm-gui.exe` para los lanzamientos de escritorio, evitando una consola auxiliar de `wezterm.exe`. La ventana del launcher pide confirmación antes de abrir la terminal.
-
-Los logs de ejecución deben escribirse en:
-
-```text
-%LOCALAPPDATA%\TenchyShell\logs\
-```
-
-La carpeta `logs/` del repositorio solo documenta la ubicación reservada; no debe contener logs reales ni datos de usuario.
-
-## Prueba del message loop y recuperación
-
-Ejecutar el shell desde una consola de desarrollo:
-
-```powershell
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj
-```
-
-La aplicación debe permanecer ejecutándose sin mostrar una ventana propia. Durante el desarrollo:
-
-- `Ctrl+C` solicita un cierre limpio y libera la ventana de mensajes y el hotkey registrado.
-- el hotkey configurado en `recovery` inicia `explorer.exe` como mecanismo de recuperación.
-
-### Modo de prueba sin Explorer
-
-Solo en una VM o usuario secundario, TenchyShell puede detener Explorer tras haber registrado el hotkey de recuperación:
-
-```powershell
-dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer config/TenchyShell.without-explorer.example.toml
-```
-
-El programa registra primero los hotkeys antes de solicitar la salida cooperativa de `explorer.exe`. No modifica Winlogon. Usa el hotkey configurado en `recovery` para iniciar Explorer nuevamente.
-
-La prueba sin Explorer debe hacerse únicamente en una máquina virtual o con un usuario secundario. No modificar Winlogon. Para recuperar una sesión, pulsa el hotkey de recuperación, espera que Explorer aparezca y luego cierra TenchyShell con `Ctrl+C`.
-
-Cuando la salida de Explorer termina limpiamente, TenchyShell usa el área completa de cada monitor para sus operaciones de layout, movimiento, redimensionado, panel y bandeja. Al recuperar Explorer vuelve a respetar el área reservada por su taskbar; TenchyShell no modifica el área global de trabajo de Windows.
-
-## Seguridad durante el desarrollo
-
-No cambiar permanentemente la configuración de Winlogon. Las pruebas sin `explorer.exe` deben realizarse primero en una máquina virtual o con un usuario secundario y siempre debe conservarse una ruta para iniciar `explorer.exe` manualmente.
-
-La verificación manual completa y las limitaciones conocidas están en [`docs/MANUAL_TESTING.md`](docs/MANUAL_TESTING.md).
+[MIT](LICENSE). Las dependencias de terceros conservan sus propias licencias.

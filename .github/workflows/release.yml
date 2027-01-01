@@ -2,48 +2,396 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: "SHA completo del commit aprobado; ejecutar sobre el tag de versión"
+        required: true
+        type: string
   push:
+    branches:
+      - master
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  resolve:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      enabled: ${{ steps.resolve.outputs.enabled }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      source_ref: ${{ steps.resolve.outputs.source_ref }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          dotnet-version: "10.0.x"
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+        run: ./scripts/resolve-release.ps1
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.enabled == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:RELEASE_SHA) { throw 'HEAD no coincide con el SHA aprobado.' }
+          $source = Get-Content -LiteralPath src/TenchyShell.Core/ProductInfo.cs -Raw
+          $versions = [regex]::Matches($source, 'public const string Version = "([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)";')
+          if ($versions.Count -ne 1 -or $env:RELEASE_TAG -cne "v$($versions[0].Groups[1].Value)") {
+            throw 'La versión no coincide con el tag previsto.'
+          }
+          $status = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'El checkout debe estar limpio.' }
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installDir = Join-Path $env:RUNNER_TEMP 'tenchyshell-dotnet'
+          if (Test-Path -LiteralPath $installDir) { throw "El directorio del SDK ya existe." }
+          "DOTNET_INSTALL_DIR=$installDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "10.0.405"
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = Join-Path $env:DOTNET_INSTALL_DIR 'dotnet.exe'
+          $resolved = (Get-Command dotnet -CommandType Application).Source
+          if ($resolved -ine $expected) { throw "dotnet no se resolvió desde el directorio aislado." }
+          $version = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne '10.0.405') {
+            throw "El SDK seleccionado no es 10.0.405."
+          }
       - run: dotnet restore TenchyShell.slnx
       - run: dotnet build TenchyShell.slnx --configuration Release --no-restore
       - run: dotnet test TenchyShell.slnx --configuration Release --no-build
       - shell: pwsh
         run: |
-          Install-Module Pester -MinimumVersion 5.0.0 -Force -Scope CurrentUser
-          .\\scripts\\test-installer.ps1
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser
+          Import-Module Pester -RequiredVersion 5.7.1 -Force
+          foreach ($path in @('./tests/Install-TenchyShell.Tests.ps1', './tests/ToolingSafety.Tests.ps1', './tests/Resolve-Release.Tests.ps1')) {
+            $result = Invoke-Pester -Path $path -PassThru
+            if ($result.Result -ne 'Passed' -or $result.PassedCount -lt 1) {
+              throw "Pester falló o no ejecutó pruebas en $path."
+            }
+          }
       - shell: pwsh
-        run: .\\scripts\\publish.ps1 -Configuration Release
+        run: ./scripts/publish.ps1 -Configuration Release
       - shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $source = "publish\\TenchyShell\\Release\\win-x64"
-          $archive = "TenchyShell-$tag-win-x64.zip"
-          Compress-Archive -Path "$source\\*" -DestinationPath $archive
-          (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content "$archive.sha256" -NoNewline
-          $checksum = Get-Content "$archive.sha256" -Raw
-          .\\scripts\\Install-TenchyShell.ps1 `
-            -ArchivePath $archive `
-            -ExpectedSha256 $checksum `
-            -SkipDependencies `
-            -InstallDirectory (Join-Path $env:RUNNER_TEMP "TenchyShell-install-check") `
-            -UserConfigPath (Join-Path $env:RUNNER_TEMP "TenchyShell-config-check.toml") `
-            -WhatIf
+          $ErrorActionPreference = 'Stop'
+          $source = (Resolve-Path 'publish/TenchyShell/Release/win-x64').Path
+          $manifest = Get-Content -LiteralPath (Join-Path $source 'benchmark-release.json') -Raw | ConvertFrom-Json
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo resolver HEAD." }
+          $status = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0 -or
+              $manifest.schemaVersion -ne 1 -or $manifest.product -cne 'TenchyShell' -or
+              $manifest.configuration -cne 'Release' -or $manifest.runtime -cne 'win-x64' -or
+              $manifest.gitCommit -cne $head -or $manifest.gitDirty -isnot [bool] -or $manifest.gitDirty) {
+            throw "El manifiesto no corresponde al checkout limpio de Release."
+          }
+          $stdout = Join-Path $env:RUNNER_TEMP 'tenchyshell-check-out.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'tenchyshell-check-err.txt'
+          & (Join-Path $source 'TenchyShell.exe') --check (Join-Path $source 'TenchyShell.example.toml') 1> $stdout 2> $stderr
+          $checkCode = $LASTEXITCODE
+          $errors = @(Get-Content -LiteralPath $stderr | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          $allowed = @(
+            "[ADVERTENCIA] Diagnóstico: no se encontró terminal ('wt.exe')."
+            "[ADVERTENCIA] Diagnóstico: no se encontró shell de comandos ('powershell.exe')."
+            "[ADVERTENCIA] Diagnóstico: no se encontró file manager ('explorer.exe')."
+            "[ADVERTENCIA] Diagnóstico: no se encontró navegador ('msedge.exe')."
+          )
+          if ($checkCode -eq 2 -and $errors.Count -gt 0 -and
+              @($errors | Where-Object { $_ -cnotin $allowed }).Count -eq 0) {
+            Write-Warning "El perfil incluido es válido, pero faltan dependencias de escritorio en el runner."
+            $errors | ForEach-Object { Write-Warning $_ }
+          } elseif ($checkCode -ne 0 -or $errors.Count -ne 0) {
+            $errors | ForEach-Object { Write-Host $_ }
+            throw "El paquete falló --check (código $checkCode)."
+          }
+          Get-Content -LiteralPath $stdout | Write-Host
+          $bundle = Join-Path $env:RUNNER_TEMP 'release-bundle'
+          New-Item -ItemType Directory -Path $bundle | Out-Null
+          $archive = Join-Path $bundle "TenchyShell-$($env:RELEASE_TAG)-win-x64.zip"
+          Compress-Archive -Path "$source/*" -DestinationPath $archive
+          $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksum | Set-Content -LiteralPath "$archive.sha256" -NoNewline
+          ./scripts/Install-TenchyShell.ps1 -ArchivePath $archive -ExpectedSha256 $checksum -SkipDependencies `
+            -InstallDirectory (Join-Path $env:RUNNER_TEMP 'TenchyShell-install-check') `
+            -UserConfigPath (Join-Path $env:RUNNER_TEMP 'TenchyShell-config-check.toml') -WhatIf
+          Copy-Item -LiteralPath scripts/Install-TenchyShell.ps1 -Destination $bundle
+          [ordered]@{
+            tag = $env:RELEASE_TAG
+            commit = $head
+            archiveSha256 = $checksum
+            installerSha256 = (Get-FileHash -LiteralPath (Join-Path $bundle 'Install-TenchyShell.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundle 'release-metadata.json') -Encoding utf8
+          # GitHub Actions usa LASTEXITCODE al terminar el paso de PowerShell.
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release-bundle/*
+          if-no-files-found: error
+
+  attest:
+    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual'
+    needs: [resolve, build]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release-bundle
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-bundle/TenchyShell-${{ needs.resolve.outputs.tag }}-win-x64.zip
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-bundle/Install-TenchyShell.ps1
+
+  publish:
+    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual'
+    needs: [resolve, build, attest]
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+      attestations: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release-bundle
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          APPROVED_SHA: ${{ needs.resolve.outputs.sha }}
+          RELEASE_MODE: ${{ needs.resolve.outputs.mode }}
+          SOURCE_REF: ${{ needs.resolve.outputs.source_ref }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          gh release create $tag "TenchyShell-$tag-win-x64.zip" "TenchyShell-$tag-win-x64.zip.sha256" "scripts/Install-TenchyShell.ps1" --generate-notes
+          $ErrorActionPreference = 'Stop'
+          # The environment must have real required reviewers configured.
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+          $environment = Invoke-RestMethod -Uri "$api/environments/release" -Headers $headers
+          $reviewRules = @($environment.protection_rules | Where-Object {
+            $_.type -ceq 'required_reviewers' -and
+            @($_.reviewers | Where-Object { $_.type -in @('User', 'Team') -and $_.reviewer.id -gt 0 }).Count -gt 0
+          })
+          if ($reviewRules.Count -eq 0) {
+            throw 'Configura revisores obligatorios en el entorno release antes de publicar.'
+          }
+          # El historial está asociado al run y no identifica el intento.
+          if ($env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -notmatch '\A[0-9]+\z') {
+            throw 'La publicación requiere un run nuevo con aprobación propia. No se permiten reintentos del job.'
+          }
+          if ($environment.id -le 0 -or $environment.name -cne 'release') {
+            throw 'No se pudo identificar el entorno release.'
+          }
+          $reviews = Invoke-RestMethod -Uri "$api/actions/runs/$($env:GITHUB_RUN_ID)/approvals" -Headers $headers
+          $approvals = @($reviews | Where-Object {
+            $_.state -ceq 'approved' -and $_.user.type -ceq 'User' -and $_.user.id -gt 0 -and
+            @($_.environments | Where-Object { $_.id -eq $environment.id }).Count -gt 0
+          })
+          if ($approvals.Count -eq 0) {
+            throw 'No consta una aprobación humana del entorno release para este run.'
+          }
+          if (($env:RELEASE_MODE -eq 'automatic' -and $env:SOURCE_REF -cne 'refs/heads/master') -or
+              ($env:RELEASE_MODE -eq 'manual' -and $env:SOURCE_REF -cne "refs/tags/$($env:RELEASE_TAG)") -or
+              $env:RELEASE_MODE -notin @('automatic', 'manual')) {
+            throw 'La referencia de procedencia no es válida.'
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP 'release-bundle'
+          $metadata = Get-Content -LiteralPath (Join-Path $bundle 'release-metadata.json') -Raw | ConvertFrom-Json
+          if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z' -or
+              $env:APPROVED_SHA -notmatch '\A[0-9a-fA-F]{40}\z' -or
+              $metadata.tag -cne $env:RELEASE_TAG -or $metadata.commit -ine $env:APPROVED_SHA) {
+            throw "El artefacto no corresponde al tag y SHA aprobados."
+          }
+          $archive = Join-Path $bundle "TenchyShell-$($env:RELEASE_TAG)-win-x64.zip"
+          $installer = Join-Path $bundle 'Install-TenchyShell.ps1'
+          $checksum = (Get-Content -LiteralPath "$archive.sha256" -Raw).Trim()
+          if ($checksum -notmatch '\A[0-9a-fA-F]{64}\z' -or $checksum -ine $metadata.archiveSha256 -or
+              (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $checksum -or
+              (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ine $metadata.installerSha256) {
+            throw "Los hashes del artefacto no coinciden."
+          }
+          foreach ($asset in @($archive, $installer)) {
+            gh attestation verify $asset --repo $env:GITHUB_REPOSITORY `
+              --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/release.yml" `
+              --source-digest $env:APPROVED_SHA --source-ref $env:SOURCE_REF --deny-self-hosted-runners
+            if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar la procedencia de $asset." }
+          }
+          # Solo un 404 significa que el recurso no existe. Otros errores abortan.
+          function Get-OptionalGitHubResource([string] $Uri) {
+            try {
+              return Invoke-RestMethod -Uri $Uri -Headers $headers
+            } catch {
+              if ($_.Exception.Response.StatusCode -eq 404) { return $null }
+              throw
+            }
+          }
+          function Get-TagCommit {
+            $ref = Get-OptionalGitHubResource "$api/git/ref/tags/$($env:RELEASE_TAG)"
+            if ($null -eq $ref) { return $null }
+            if ($ref.ref -cne "refs/tags/$($env:RELEASE_TAG)") { throw 'Referencia de tag inesperada.' }
+            $object = $ref.object
+            for ($depth = 0; $depth -lt 10; $depth++) {
+              if ($object.sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'SHA de tag inválido.' }
+              if ($object.type -ceq 'commit') { return $object.sha }
+              if ($object.type -cne 'tag') { throw 'El tag no apunta a un commit.' }
+              $object = (Invoke-RestMethod -Uri "$api/git/tags/$($object.sha)" -Headers $headers).object
+            }
+            throw 'Demasiados niveles de tags anotados.'
+          }
+          # La lista incluye borradores visibles al token con contents:write.
+          function Get-ReleasesForTag {
+            $json = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+            if ($LASTEXITCODE -ne 0) { throw 'No se pudo consultar la lista de releases.' }
+            $pages = ($json -join "`n") | ConvertFrom-Json -NoEnumerate
+            foreach ($page in $pages) {
+              foreach ($release in $page) {
+                if ($release.tag_name -ceq $env:RELEASE_TAG) { $release }
+              }
+            }
+          }
+          if (@(Get-ReleasesForTag).Count -ne 0) {
+            throw 'El release ya existe. No se sobrescriben releases ni assets.'
+          }
+          $remoteCommit = Get-TagCommit
+          if ($null -eq $remoteCommit) {
+            if ($env:RELEASE_MODE -ne 'automatic') { throw 'El tag manual ya no existe.' }
+            try {
+              $body = @{ ref = "refs/tags/$($env:RELEASE_TAG)"; sha = $env:APPROVED_SHA } | ConvertTo-Json
+              Invoke-RestMethod -Method Post -Uri "$api/git/refs" -Headers $headers -Body $body -ContentType 'application/json' | Out-Null
+            } catch {
+              throw "No se pudo crear el tag sin sobrescritura. Comprueba el estado remoto antes de reintentar. $($_.Exception.Message)"
+            }
+            $remoteCommit = Get-TagCommit
+          }
+          if ($remoteCommit -cne $env:APPROVED_SHA) {
+            throw 'El tag remoto no apunta al SHA aprobado. No se modifica.'
+          }
+          if (@(Get-ReleasesForTag).Count -ne 0) {
+            throw 'El release ya existe. No se sobrescribe.'
+          }
+          # Este flujo publica en GitHub.com. Construir la URL de carga evita enviar el
+          # token a una dirección recibida de una respuesta no validada.
+          if ($env:GITHUB_API_URL -cne 'https://api.github.com' -or
+              $env:GITHUB_REPOSITORY -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') {
+            throw 'Servidor o repositorio no admitido para la publicación.'
+          }
+          $body = @{
+            tag_name = $env:RELEASE_TAG
+            # Defensa si el tag desaparece antes de crear el borrador. Si existe,
+            # GitHub ignora target_commitish; Get-TagCommit valida el SHA real.
+            target_commitish = $env:APPROVED_SHA
+            draft = $true
+            generate_release_notes = $true
+          } | ConvertTo-Json
+          try {
+            $draft = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers `
+              -Body $body -ContentType 'application/json' -MaximumRedirection 0
+          } catch {
+            # GitHub puede responder 403/404 si el token carece de permisos para
+            # cambios en workflows. No se eluden las restricciones de permisos.
+            throw "No se pudo crear el borrador. Revisa los permisos y el estado remoto antes de reintentar. $($_.Exception.Message)"
+          }
+          if (($draft.id -isnot [long] -and $draft.id -isnot [int]) -or $draft.id -le 0 -or $draft.tag_name -cne $env:RELEASE_TAG -or
+              $draft.draft -isnot [bool] -or -not $draft.draft) {
+            throw 'La respuesta de creación no identifica el borrador esperado. Revisa el estado remoto.'
+          }
+          $draftId = $draft.id
+          $uploadBase = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$draftId/assets"
+          function Get-ExpectedDraft {
+            $release = Invoke-RestMethod -Uri "$api/releases/$draftId" -Headers $headers -MaximumRedirection 0
+            if ($release.id -ne $draftId -or $release.tag_name -cne $env:RELEASE_TAG -or
+                $release.draft -isnot [bool] -or -not $release.draft) {
+              throw 'El borrador cambió antes de publicar. Revisa el estado remoto.'
+            }
+            return $release
+          }
+          $expectedAssets = @{}
+          foreach ($path in @($archive, "$archive.sha256", $installer)) {
+            $null = Get-ExpectedDraft
+            $file = Get-Item -LiteralPath $path
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = $file.Name
+            # La API rechaza nombres duplicados. No se eliminan ni reemplazan assets.
+            $uploadUri = "${uploadBase}?name=$([uri]::EscapeDataString($name))"
+            $asset = Invoke-RestMethod -Method Post -Uri $uploadUri -Headers $headers `
+              -InFile $file.FullName -ContentType 'application/octet-stream' -MaximumRedirection 0
+            if (($asset.id -isnot [long] -and $asset.id -isnot [int]) -or $asset.id -le 0 -or $asset.name -cne $name -or
+                $asset.state -cne 'uploaded' -or $asset.size -ne $file.Length -or
+                $asset.digest -cne "sha256:$hash") {
+              throw 'La carga no coincide con el archivo esperado. El borrador queda sin publicar.'
+            }
+            $expectedAssets[$name] = @{ name = $name; id = $asset.id; size = $file.Length; digest = "sha256:$hash" }
+          }
+          # Consultar únicamente el ID devuelto al crear el borrador. Nunca resolverlo por tag.
+          $current = Get-ExpectedDraft
+          if (@($current.assets).Count -ne $expectedAssets.Count) {
+            throw 'La cantidad de assets cambió antes de publicar. Revisa el estado remoto.'
+          }
+          $seen = @{}
+          foreach ($asset in $current.assets) {
+            $expected = $expectedAssets[$asset.name]
+            if ($null -eq $expected -or $asset.name -cne $expected.name -or $seen.ContainsKey($asset.name) -or $asset.id -ne $expected.id -or
+                $asset.state -cne 'uploaded' -or $asset.size -ne $expected.size -or $asset.digest -cne $expected.digest) {
+              throw 'Los assets remotos cambiaron antes de publicar. El borrador queda sin publicar.'
+            }
+            $seen[$asset.name] = $true
+          }
+          if ((Get-TagCommit) -cne $env:APPROVED_SHA) {
+            throw 'El tag cambió durante la carga. El borrador queda sin publicar.'
+          }
+          $body = @{ draft = $false } | ConvertTo-Json
+          $published = Invoke-RestMethod -Method Patch -Uri "$api/releases/$draftId" -Headers $headers `
+            -Body $body -ContentType 'application/json' -MaximumRedirection 0
+          if ($published.id -ne $draftId -or $published.tag_name -cne $env:RELEASE_TAG -or
+              $published.draft -isnot [bool] -or $published.draft) {
+            throw 'No se pudo confirmar la publicación del ID esperado. Revisa el estado remoto.'
+          }
+          if ((Get-TagCommit) -cne $env:APPROVED_SHA) {
+            throw 'El tag cambió durante la publicación. El release ya puede estar publicado. Revisa el estado remoto.'
+          }

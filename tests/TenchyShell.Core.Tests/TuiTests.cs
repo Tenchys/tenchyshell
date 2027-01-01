@@ -79,32 +79,37 @@ public sealed class TuiTests
     }
 
     [Fact]
-    public void TelemetrySummaryScriptLocatorFindsSiblingAndDevelopmentScripts()
+    public void TelemetrySummaryScriptLocatorOnlyUsesApplicationDirectory()
     {
         var directory = CreateTemporaryDirectory();
         try
         {
-            var configurationDirectory = Path.Combine(directory, "config");
-            var siblingScripts = Path.Combine(configurationDirectory, "scripts");
-            Directory.CreateDirectory(siblingScripts);
-            var siblingScript = Path.Combine(siblingScripts, TelemetrySummaryScriptLocator.ScriptFileName);
-            File.WriteAllText(siblingScript, "# test");
-            var configurationPath = Path.Combine(configurationDirectory, "TenchyShell.toml");
+            var fakeScripts = Path.Combine(directory, "scripts");
+            Directory.CreateDirectory(fakeScripts);
+            File.WriteAllText(Path.Combine(fakeScripts, TelemetrySummaryScriptLocator.ScriptFileName), "# outside product");
 
-            Assert.Equal(siblingScript, TelemetrySummaryScriptLocator.Find(configurationPath, "C:\\missing\\TenchyShell.exe", "C:\\missing"));
+            var applicationDirectory = Path.Combine(directory, "app");
+            Assert.Null(TelemetrySummaryScriptLocator.Find(applicationDirectory));
+            Assert.Null(TelemetrySummaryScriptLocator.Find("relative"));
 
-            File.Delete(siblingScript);
-            var developmentScripts = Path.Combine(directory, "scripts");
-            Directory.CreateDirectory(developmentScripts);
-            var developmentScript = Path.Combine(developmentScripts, TelemetrySummaryScriptLocator.ScriptFileName);
-            File.WriteAllText(developmentScript, "# test");
+            var installedScripts = Path.Combine(applicationDirectory, "scripts");
+            Directory.CreateDirectory(installedScripts);
+            var installedScript = Path.Combine(installedScripts, TelemetrySummaryScriptLocator.ScriptFileName);
+            File.WriteAllText(installedScript, "# product");
 
-            Assert.Equal(developmentScript, TelemetrySummaryScriptLocator.Find(configurationPath, "C:\\missing\\TenchyShell.exe", "C:\\missing"));
+            Assert.Equal(installedScript, TelemetrySummaryScriptLocator.Find(applicationDirectory));
         }
         finally
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public void TelemetrySummaryScriptIsDistributedWithApplicationBinaries()
+    {
+        Assert.Equal(Path.Combine(AppContext.BaseDirectory, "scripts", TelemetrySummaryScriptLocator.ScriptFileName),
+            TelemetrySummaryScriptLocator.Find());
     }
 
     [Fact]
@@ -152,6 +157,24 @@ public sealed class TuiTests
 
         Assert.True(result.Truncated);
         Assert.Equal(4, Encoding.UTF8.GetByteCount(result.Output));
+    }
+
+    [Fact]
+    public async Task ExternalWidgetReportsTruncatedOutput()
+    {
+        var widget = new TuiWidgetConfiguration
+        {
+            Command = "powershell.exe",
+            Arguments = new[] { "-NoProfile", "-Command", "[Console]::Out.Write('abcdefgh')" },
+            MaxOutputBytes = 4,
+            TimeoutMilliseconds = 10000
+        };
+
+        var result = await new ExternalWidgetCommandRunner().ExecuteAsync(widget);
+
+        Assert.True(result.Succeeded);
+        Assert.True(result.Truncated);
+        Assert.Equal("abcd", result.Output);
     }
 
     [Fact]
@@ -293,6 +316,164 @@ public sealed class TuiTests
     }
 
     [Fact]
+    public async Task ApiCallbacksDoNotBlockConnectionOrDisconnection()
+    {
+        var client = new CallbackDuringConnectionClient();
+        using var output = new StringWriter();
+        var tui = new TuiApplication(
+            new ShellConfiguration { Api = new LocalApiConfiguration { Enabled = true } },
+            Array.Empty<string>(), "config.toml", new NullLogger(),
+            new StringReader("\u001b"), output, apiClientFactory: () => client);
+
+        await Task.Run(() =>
+        {
+            tui.HandleKey(ConsoleKey.DownArrow);
+            tui.HandleKey(ConsoleKey.Enter);
+            tui.HandleKey(ConsoleKey.Escape);
+        }).WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.True(client.Disconnected);
+    }
+
+    [Fact]
+    public async Task ApiBurstDuringConnectionRendersLatestSnapshot()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var rendered = new ManualResetEventSlim();
+        var client = new BurstApiClient(entered, release);
+        using var output = new SnapshotWriter(rendered);
+        var tui = new TuiApplication(
+            new ShellConfiguration { Api = new LocalApiConfiguration { Enabled = true } },
+            Array.Empty<string>(), "config.toml", new NullLogger(),
+            new StringReader("\u001b"), output, apiClientFactory: () => client);
+        var connecting = Task.Run(() => { tui.HandleKey(ConsoleKey.DownArrow); tui.HandleKey(ConsoleKey.Enter); });
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            await Task.Run(() =>
+            {
+                for (var index = 1; index <= 1000; index++) client.Emit(index);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+            // El render sigue retenido por la suscripción. Sólo queda el último snapshot.
+            var pending = typeof(TuiApplication).GetField("pendingApiSnapshot",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var snapshot = Assert.IsType<TenchyShell.Core.LocalApi.LocalApiSnapshot>(pending!.GetValue(tui));
+            Assert.Equal(1000, snapshot.ActiveWorkspace);
+        }
+        finally { release.Set(); }
+        await connecting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(rendered.Wait(TimeSpan.FromSeconds(5)));
+        tui.HandleKey(ConsoleKey.Escape);
+    }
+
+    [Fact]
+    public async Task DelayedSubscriptionContinuationDoesNotReplaceLaterEvent()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var rendered = new ManualResetEventSlim();
+        var client = new BurstApiClient(entered, release);
+        using var output = new SnapshotWriter(rendered, 2);
+        var tui = new TuiApplication(
+            new ShellConfiguration { Api = new LocalApiConfiguration { Enabled = true } },
+            Array.Empty<string>(), "config.toml", new NullLogger(),
+            new StringReader("\u001b"), output, apiClientFactory: () => client);
+        var connecting = Task.Run(() => { tui.HandleKey(ConsoleKey.DownArrow); tui.HandleKey(ConsoleKey.Enter); });
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            client.EmitInitial(1);
+            client.Emit(2);
+        }
+        finally { release.Set(); }
+        await connecting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(rendered.Wait(TimeSpan.FromSeconds(5)));
+        Assert.DoesNotContain("Workspace activo: 1" + Environment.NewLine, output.ToString());
+        tui.HandleKey(ConsoleKey.Escape);
+    }
+
+    [Fact]
+    public async Task ApiReconnectDropsCallbacksFromPreviousConnection()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var rendered = new ManualResetEventSlim();
+        using var firstEntered = new ManualResetEventSlim();
+        using var firstRelease = new ManualResetEventSlim(true);
+        using var output = new SnapshotWriter(rendered);
+        var first = new BurstApiClient(firstEntered, firstRelease);
+        var second = new BurstApiClient(entered, release);
+        var clients = new Queue<ILocalApiClient>([first, second]);
+        var tui = new TuiApplication(
+            new ShellConfiguration { Api = new LocalApiConfiguration { Enabled = true } },
+            Array.Empty<string>(), "config.toml", new NullLogger(),
+            new StringReader("\u001b"), output, apiClientFactory: () => clients.Dequeue());
+        tui.HandleKey(ConsoleKey.DownArrow);
+        tui.HandleKey(ConsoleKey.Enter);
+        var late = first.CaptureUpdate();
+        var lateState = first.CaptureState();
+        first.EmitState(LocalApiClientState.Faulted, "connection failed");
+        var reconnecting = Task.Run(() => tui.HandleKey(ConsoleKey.R));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            second.Emit(1000);
+            late(999);
+            lateState(LocalApiClientState.Faulted, "old connection");
+        }
+        finally { release.Set(); }
+        await reconnecting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(rendered.Wait(TimeSpan.FromSeconds(5)));
+        tui.HandleKey(ConsoleKey.Escape);
+    }
+
+    private sealed class SnapshotWriter(ManualResetEventSlim rendered, int expectedWorkspace = 1000) : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            base.WriteLine(value);
+            if (value == $"Workspace activo: {expectedWorkspace}") rendered.Set();
+        }
+    }
+
+    private sealed class BurstApiClient(ManualResetEventSlim entered, ManualResetEventSlim release) : ILocalApiClient
+    {
+        public LocalApiClientState State => LocalApiClientState.Connected;
+        public TenchyShell.Core.LocalApi.LocalApiSnapshot? Snapshot => null;
+        public string? Error => null;
+        public event EventHandler<LocalApiStateChangedEventArgs>? StateChanged;
+        public event EventHandler<LocalApiSnapshotEventArgs>? SnapshotReceived;
+        public event EventHandler<LocalApiSnapshotEventArgs>? UpdateReceived;
+        public Task ConnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<TenchyShell.Core.LocalApi.LocalApiSnapshot?> RequestSnapshotAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<TenchyShell.Core.LocalApi.LocalApiSnapshot?>(null);
+        public Task SubscribeAsync(CancellationToken cancellationToken = default)
+        {
+            entered.Set();
+            release.Wait(cancellationToken);
+            return Task.CompletedTask;
+        }
+        public void Emit(int workspace) => UpdateReceived?.Invoke(this,
+            new LocalApiSnapshotEventArgs(new(workspace, [], [], [])));
+        public void EmitInitial(int workspace) => SnapshotReceived?.Invoke(this,
+            new LocalApiSnapshotEventArgs(new(workspace, [], [], [])));
+        public Action<int> CaptureUpdate()
+        {
+            var callback = UpdateReceived;
+            return workspace => callback?.Invoke(this, new LocalApiSnapshotEventArgs(new(workspace, [], [], [])));
+        }
+        public void EmitState(LocalApiClientState state, string? error) => StateChanged?.Invoke(this, new(state, error));
+        public Action<LocalApiClientState, string?> CaptureState()
+        {
+            var callback = StateChanged;
+            return (state, error) => callback?.Invoke(this, new(state, error));
+        }
+        public Task DisconnectAsync() => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
     public async Task BenchmarkingWidgetRunnerWritesOnlySafeAggregateMetrics()
     {
         var directory = CreateTemporaryDirectory();
@@ -377,6 +558,28 @@ public sealed class TuiTests
         public void Info(string message) { }
         public void Error(string message) { }
         public void Error(string message, Exception exception) { }
+    }
+
+    private sealed class CallbackDuringConnectionClient : ILocalApiClient
+    {
+        public LocalApiClientState State => LocalApiClientState.Connected;
+        public TenchyShell.Core.LocalApi.LocalApiSnapshot? Snapshot => null;
+        public string? Error => null;
+        public bool Disconnected { get; private set; }
+        public event EventHandler<TenchyShell.Tui.LocalApiStateChangedEventArgs>? StateChanged;
+        public event EventHandler<LocalApiSnapshotEventArgs>? SnapshotReceived { add { } remove { } }
+        public event EventHandler<LocalApiSnapshotEventArgs>? UpdateReceived { add { } remove { } }
+
+        public Task ConnectAsync(CancellationToken cancellationToken = default) => Task.Run(() =>
+            StateChanged?.Invoke(this, new(TenchyShell.Tui.LocalApiClientState.Connected, null)), cancellationToken);
+        public Task<TenchyShell.Core.LocalApi.LocalApiSnapshot?> RequestSnapshotAsync(CancellationToken cancellationToken = default) => Task.FromResult<TenchyShell.Core.LocalApi.LocalApiSnapshot?>(null);
+        public Task SubscribeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DisconnectAsync() => Task.Run(() =>
+        {
+            StateChanged?.Invoke(this, new(TenchyShell.Tui.LocalApiClientState.Unavailable, null));
+            Disconnected = true;
+        });
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class FixedWidgetRunner(WidgetExecutionResult result) : IWidgetCommandRunner

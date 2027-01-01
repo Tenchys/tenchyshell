@@ -24,13 +24,16 @@ public sealed class WindowSwitcherWindow : IDisposable
     private readonly ILogger? logger;
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
     private readonly SessionStabilityMetrics? stabilityMetrics;
+    private readonly MessageLoopHost? messageLoop;
     private readonly WindowFocusRestrictionCache focusRestrictionCache = new();
     private IntPtr windowHandle;
     private IntPtr previousForegroundWindow;
+    private TenchyShell.Core.Windows.WorkspaceWindowSnapshot? previousForegroundSnapshot;
     private ushort windowClassAtom;
     private WindowSwitcherState state = new(Array.Empty<WindowSwitcherItem>());
     private WorkspaceOperationSnapshot? operationSnapshot;
     private bool isVisible;
+    private bool altTabSession;
     private bool isDisposed;
 
     public WindowSwitcherWindow(
@@ -39,7 +42,8 @@ public sealed class WindowSwitcherWindow : IDisposable
         WindowSwitcherConfiguration configuration,
         ILogger? logger = null,
         LiveBenchmarkRecorder? benchmarkRecorder = null,
-        SessionStabilityMetrics? stabilityMetrics = null)
+        SessionStabilityMetrics? stabilityMetrics = null,
+        MessageLoopHost? messageLoop = null)
     {
         this.workspaceSource = workspaceSource;
         this.windowService = windowService;
@@ -47,6 +51,7 @@ public sealed class WindowSwitcherWindow : IDisposable
         this.logger = logger;
         this.benchmarkRecorder = benchmarkRecorder?.IsEnabled == true ? benchmarkRecorder : null;
         this.stabilityMetrics = stabilityMetrics;
+        this.messageLoop = messageLoop;
         windowProcedure = WindowProcedure;
         moduleHandle = NativeMethods.GetModuleHandle(null);
     }
@@ -68,9 +73,16 @@ public sealed class WindowSwitcherWindow : IDisposable
     /// <summary>Inicia o avanza el conmutador reteniendo Alt.</summary>
     public void BeginAltTab(bool backwards)
     {
+        if (workspaceSource.IsTransitionPending) return;
         if (!isVisible)
         {
-            Show();
+            Show(altTab: true);
+            if (state.Items.FirstOrDefault()?.Handle != previousForegroundWindow)
+            {
+                if (backwards) state.SelectLast(GetVisibleItemCount());
+                Invalidate();
+                return;
+            }
         }
 
         state.Move(backwards, GetVisibleItemCount());
@@ -81,9 +93,16 @@ public sealed class WindowSwitcherWindow : IDisposable
 
     public void CancelSelection() => Hide(restorePreviousFocus: true);
 
-    public void Show()
+    public void Show(bool altTab = false)
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
+        if (workspaceSource.IsTransitionPending) return;
+        previousForegroundWindow = windowService.GetForegroundWindow();
+        previousForegroundSnapshot = previousForegroundWindow == IntPtr.Zero
+            ? null
+            : new TenchyShell.Core.Windows.WorkspaceWindowSnapshot(previousForegroundWindow,
+                windowService.GetWindowMetadata(previousForegroundWindow));
+        altTabSession = altTab;
         operationSnapshot = workspaceSource.CaptureCurrentWorkspaceSnapshot("selector");
         var workspaceItems = operationSnapshot.CurrentWindows
             .Where(snapshot => snapshot.Exists)
@@ -91,8 +110,8 @@ public sealed class WindowSwitcherWindow : IDisposable
             .ToArray();
         focusRestrictionCache.Reconcile(workspaceItems);
         state = new WindowSwitcherState(workspaceItems
-            .Select(item => item with { FocusRestricted = focusRestrictionCache.IsRestricted(item.Handle, item.Title) }));
-        previousForegroundWindow = windowService.GetForegroundWindow();
+            .Select(item => item with { FocusRestricted = focusRestrictionCache.IsRestricted(item.Handle, item.Title) }),
+            previousForegroundWindow);
         EnsureWindow();
 
         var title = configuration.TitleFormat.Replace(
@@ -130,12 +149,21 @@ public sealed class WindowSwitcherWindow : IDisposable
 
         NativeMethods.ShowWindow(windowHandle, NativeMethods.SW_HIDE);
         isVisible = false;
+        altTabSession = false;
         operationSnapshot = null;
 
-        if (restorePreviousFocus && previousForegroundWindow != IntPtr.Zero)
-        {
-            windowService.Focus(previousForegroundWindow);
-        }
+        if (restorePreviousFocus) RestorePreviousFocus();
+    }
+
+    private void RestorePreviousFocus()
+    {
+        if (workspaceSource.IsTransitionPending) return;
+        if (previousForegroundSnapshot is { Exists: true } snapshot &&
+            windowService.RevalidateWindowIdentity(snapshot))
+            _ = workspaceSource.RunFocusOperationAsync(() =>
+                windowService.RevalidateWindowIdentity(snapshot)
+                    ? windowService.Focus(snapshot.Handle)
+                    : WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow));
     }
 
     public void Dispose()
@@ -268,11 +296,17 @@ public sealed class WindowSwitcherWindow : IDisposable
 
     private void Confirm()
     {
+        if (!isVisible) return;
+        if (workspaceSource.IsTransitionPending)
+        {
+            Hide(restorePreviousFocus: false);
+            return;
+        }
         var selected = state.SelectedItem;
 
         if (selected is null)
         {
-            Hide(restorePreviousFocus: false);
+            Hide(restorePreviousFocus: true);
             stabilityMetrics?.RecordFocus(WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow));
             logger?.Error("El selector no tenía una ventana válida para enfocar.");
             return;
@@ -289,21 +323,15 @@ public sealed class WindowSwitcherWindow : IDisposable
                 failure = WorkspaceFocusFailure.AccessDenied.ToString(),
                 skippedKnownRestriction = true
             });
-            Hide(restorePreviousFocus: false);
+            Hide(restorePreviousFocus: true);
             logger?.Info($"El selector omitió HWND {selected.Handle} ('{selected.Title}') por restricción de foco conocida.");
-            if (previousForegroundWindow != IntPtr.Zero) windowService.Focus(previousForegroundWindow);
             return;
         }
 
         var foregroundBefore = windowService.GetForegroundWindow();
         var expectedSnapshot = operationSnapshot?.CurrentWindows.FirstOrDefault(item => item.Handle == selected.Handle);
-        if (expectedSnapshot is null)
-        {
-            expectedSnapshot = new TenchyShell.Core.Windows.WorkspaceWindowSnapshot(
-                selected.Handle,
-                new WorkspaceWindowMetadata(true, true, false, selected.Title, true));
-        }
-        if (expectedSnapshot.Value.Handle == IntPtr.Zero || !windowService.RevalidateWindow(expectedSnapshot.Value))
+        if (expectedSnapshot is null || expectedSnapshot.Value.Handle == IntPtr.Zero ||
+            !windowService.RevalidateWindow(expectedSnapshot.Value))
         {
             operationSnapshot?.Capture?.RecordRevalidationFailure();
             stabilityMetrics?.RecordFocus(WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow));
@@ -312,11 +340,30 @@ public sealed class WindowSwitcherWindow : IDisposable
             return;
         }
 
+        var previous = previousForegroundSnapshot;
+        Hide(restorePreviousFocus: false);
+        _ = CompleteFocusAsync(selected, expectedSnapshot.Value, previous, foregroundBefore);
+    }
+
+    private async Task CompleteFocusAsync(WindowSwitcherItem selected,
+        TenchyShell.Core.Windows.WorkspaceWindowSnapshot expected,
+        TenchyShell.Core.Windows.WorkspaceWindowSnapshot? previous,
+        IntPtr foregroundBefore)
+    {
         var stopwatch = Stopwatch.StartNew();
-        // El selector todavía posee el foreground aquí. Ocultarlo antes de esta
-        // llamada permite a Windows devolver el foco a la ventana anterior y
-        // rechazar el cambio solicitado por TenchyShell.
-        var focusResult = windowService.Focus(selected.Handle);
+        var pending = workspaceSource.RunFocusOperationAsync(() =>
+        {
+            var result = windowService.RevalidateWindow(expected)
+                ? windowService.Focus(selected.Handle)
+                : WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
+            if (!result.Succeeded && previous is { Exists: true } previousSnapshot &&
+                windowService.RevalidateWindowIdentity(previousSnapshot))
+                windowService.Focus(previousSnapshot.Handle);
+            return result;
+        });
+        if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false) != pending)
+            logger?.Error("El foco seleccionado sigue pendiente en Windows.");
+        var focusResult = await pending.ConfigureAwait(false);
         stabilityMetrics?.RecordFocus(focusResult);
         stopwatch.Stop();
         var foregroundAfter = windowService.GetForegroundWindow();
@@ -330,8 +377,6 @@ public sealed class WindowSwitcherWindow : IDisposable
             failure = focusResult.Failure.ToString(),
             durationMs = stopwatch.Elapsed.TotalMilliseconds
         });
-        Hide(restorePreviousFocus: false);
-
         if (focusResult.Succeeded)
         {
             logger?.Info($"Selector enfocó HWND {selected.Handle} ('{selected.Title}').");
@@ -340,18 +385,13 @@ public sealed class WindowSwitcherWindow : IDisposable
 
         if (focusResult.Failure == WorkspaceFocusFailure.AccessDenied)
         {
-            focusRestrictionCache.Remember(selected.Handle, selected.Title, focusResult.Failure);
+            messageLoop?.Post(() => focusRestrictionCache.Remember(selected.Handle, selected.Title, focusResult.Failure));
             const string message = "Windows restringió el foco de esta ventana por permisos. TenchyShell continuará sin elevación y restaurará la ventana anterior.";
             logger?.Error($"El selector no pudo enfocar HWND {selected.Handle} ('{selected.Title}'): {message}");
-            NativeMethods.MessageBox(IntPtr.Zero, message, "TenchyShell — foco restringido", NativeMethods.MB_OK | NativeMethods.MB_ICONWARNING);
         }
         else
         {
             logger?.Error($"El selector no pudo enfocar HWND {selected.Handle} ('{selected.Title}'); se restaurará el foco anterior.");
-        }
-        if (previousForegroundWindow != IntPtr.Zero)
-        {
-            windowService.Focus(previousForegroundWindow);
         }
     }
 
@@ -366,7 +406,8 @@ public sealed class WindowSwitcherWindow : IDisposable
 
         NativeMethods.SetTextColor(deviceContext, 0x00A0A0A0);
         var position = state.Items.Count == 0 ? "0/0" : $"{state.SelectedIndex + 1}/{state.Items.Count}";
-        var header = $"Workspace {workspaceSource.CurrentWorkspace} · {position} · Tab siguiente · Shift+Tab anterior · Enter confirmar · Escape cancelar";
+        var confirmHint = altTabSession ? "Soltar Alt confirmar" : "Enter confirmar";
+        var header = $"Workspace {workspaceSource.CurrentWorkspace} · {position} · Tab siguiente · Shift+Tab anterior · {confirmHint} · Escape cancelar";
         NativeMethods.TextOut(deviceContext, 24, 20, header, header.Length);
 
         var y = 64;

@@ -36,7 +36,8 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
                        (snapshot.IsOperable || managedHidden) &&
                        !string.IsNullOrWhiteSpace(snapshot.Title);
             })
-            .Select(snapshot => new MinimizedWindowEntry(snapshot.Handle, snapshot.Title, workspace));
+            .Select(snapshot => new MinimizedWindowEntry(snapshot.Handle, snapshot.Title, workspace,
+                snapshot.ProcessId, snapshot.Metadata.ThreadId));
 
         // Fuera de WorkspaceManager se conserva el contrato de dobles antiguos.
         if (operation.Capture is null && operation.CurrentWindows.Count == 0)
@@ -49,7 +50,8 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
             }).Where(item => item.metadata.Exists && item.metadata.IsMinimized &&
                 (item.metadata.IsVisible || item.managedHidden) && (item.metadata.IsOperable || item.managedHidden) &&
                 !string.IsNullOrWhiteSpace(item.metadata.Title))
-                .Select(item => new MinimizedWindowEntry(item.windowHandle, item.metadata.Title, workspace));
+                .Select(item => new MinimizedWindowEntry(item.windowHandle, item.metadata.Title, workspace,
+                    item.metadata.ProcessId, item.metadata.ThreadId));
         }
 
         return new MinimizedWindowMenuState(entries, workspace);
@@ -57,6 +59,8 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
 
     public WorkspaceFocusResult RestoreAndFocus(MinimizedWindowEntry entry)
     {
+        if (workspaceSource.IsTransitionPending)
+            return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
         if (entry.Handle == IntPtr.Zero || entry.Workspace != workspaceSource.CurrentWorkspace)
         {
             return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
@@ -72,20 +76,26 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
                 return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
             }
 
+            var legacyMetadata = windowService.GetWindowMetadata(entry.Handle);
+            var legacySnapshot = new WorkspaceWindowSnapshot(entry.Handle, legacyMetadata);
+            if (!entry.MatchesIdentity(legacySnapshot) || !legacySnapshot.Exists || !legacySnapshot.IsMinimized)
+                return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
+
             if (visibilityService?.IsManagedHidden(entry.Handle) == true)
             {
+                if (!windowService.TrySetVisible(legacySnapshot, visible: true))
+                    return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
                 visibilityService.Forget(entry.Handle);
-                windowService.SetVisible(entry.Handle, visible: true);
+                return windowService.RestoreAndFocus(legacySnapshot);
             }
 
-            var legacyMetadata = windowService.GetWindowMetadata(entry.Handle);
             if (!legacyMetadata.Exists || !legacyMetadata.IsVisible || !legacyMetadata.IsMinimized || !legacyMetadata.IsOperable)
             {
                 visibilityService?.Forget(entry.Handle);
                 return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
             }
 
-            return windowService.RestoreAndFocus(entry.Handle);
+            return windowService.RestoreAndFocus(legacySnapshot);
         }
 
         var snapshot = operation.CurrentWindows.FirstOrDefault(item => item.Handle == entry.Handle);
@@ -95,14 +105,10 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
             return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
         }
 
-        var wasManagedHidden = visibilityService?.IsManagedHidden(entry.Handle) == true;
-        if (wasManagedHidden)
-        {
-            if (!TryRevalidate(operation, snapshot)) return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
-            visibilityService!.Forget(entry.Handle);
-            windowService.SetVisible(entry.Handle, visible: true);
-        }
+        if (!entry.MatchesIdentity(snapshot))
+            return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
 
+        var wasManagedHidden = visibilityService?.IsManagedHidden(entry.Handle) == true;
         if (!TryRevalidate(operation, snapshot) || !snapshot.Exists || !snapshot.IsMinimized ||
             (!snapshot.IsVisible && !wasManagedHidden) ||
             (!snapshot.IsOperable && !wasManagedHidden))
@@ -111,9 +117,17 @@ public sealed class MinimizedWindowService : IMinimizedWindowService
             return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
         }
 
-        if (!TryRevalidate(operation, snapshot)) return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.InvalidWindow);
+        if (wasManagedHidden)
+        {
+            if (!windowService.TrySetVisible(snapshot, visible: true))
+                return WorkspaceFocusResult.Failed(WorkspaceFocusFailure.WindowsRejected);
+            visibilityService!.Forget(entry.Handle);
+        }
         return windowService.RestoreAndFocus(snapshot);
     }
+
+    public Task<WorkspaceFocusResult> RestoreAndFocusAsync(MinimizedWindowEntry entry) =>
+        workspaceSource.RunFocusOperationAsync(() => RestoreAndFocus(entry));
 
     private bool TryRevalidate(WorkspaceOperationSnapshot operation, WorkspaceWindowSnapshot snapshot)
     {

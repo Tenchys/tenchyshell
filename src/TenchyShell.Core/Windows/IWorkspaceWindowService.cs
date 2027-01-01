@@ -26,6 +26,12 @@ public interface IWorkspaceWindowService
     bool RevalidateWindow(WorkspaceWindowSnapshot snapshot) =>
         snapshot.Handle != IntPtr.Zero && WindowExists(snapshot.Handle);
 
+    /// <summary>Revalida la identidad aunque haya cambiado el título de la ventana.</summary>
+    bool RevalidateWindowIdentity(WorkspaceWindowSnapshot snapshot) => RevalidateWindow(snapshot);
+
+    /// <summary>Indica si aún existe evidencia propia de una ocultación.</summary>
+    bool IsVisibilityOwned(WorkspaceWindowSnapshot snapshot) => true;
+
     IReadOnlyList<IntPtr> GetVisibleTopLevelWindows();
 
     string GetWindowTitle(IntPtr windowHandle);
@@ -36,6 +42,14 @@ public interface IWorkspaceWindowService
     IntPtr GetForegroundWindow();
 
     void SetVisible(IntPtr windowHandle, bool visible);
+
+    /// <summary>Solicita un cambio de visibilidad sobre la identidad capturada.</summary>
+    bool TrySetVisible(WorkspaceWindowSnapshot snapshot, bool visible)
+    {
+        if (!RevalidateWindowIdentity(snapshot)) return false;
+        SetVisible(snapshot.Handle, visible);
+        return true;
+    }
 
     WorkspaceFocusResult Focus(IntPtr windowHandle);
 
@@ -65,7 +79,8 @@ public readonly record struct WorkspaceWindowMetadata(
     bool IsMinimized,
     string Title,
     bool IsOperable,
-    uint ProcessId = 0);
+    uint ProcessId = 0,
+    uint ThreadId = 0);
 
 public readonly record struct WorkspaceWindowSnapshot(IntPtr Handle, WorkspaceWindowMetadata Metadata, uint ProcessId = 0)
 {
@@ -77,6 +92,12 @@ public readonly record struct WorkspaceWindowSnapshot(IntPtr Handle, WorkspaceWi
     public bool IsMinimized => Metadata.IsMinimized;
     public string Title => Metadata.Title;
     public bool IsOperable => Metadata.IsOperable;
+
+    public bool HasSameIdentity(WorkspaceWindowSnapshot other) =>
+        Handle != IntPtr.Zero &&
+        Handle == other.Handle &&
+        (ProcessId == 0 || other.ProcessId == ProcessId) &&
+        (Metadata.ThreadId == 0 || other.Metadata.ThreadId == Metadata.ThreadId);
 }
 
 /// <summary>Datos efímeros de una enumeración; nunca se conserva entre acciones.</summary>

@@ -10,6 +10,7 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
 {
     private readonly MessageLoopHost messageLoop;
     private readonly LocalApiStateProvider state;
+    private readonly ILogger logger;
     private readonly CoalescedRefreshScheduler refreshScheduler;
     private readonly List<FileSystemWatcher> watchers = new();
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
@@ -24,6 +25,7 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
     {
         this.messageLoop = messageLoop;
         this.state = state;
+        this.logger = logger;
         this.benchmarkRecorder = benchmarkRecorder?.IsEnabled == true ? benchmarkRecorder : null;
         refreshScheduler = new CoalescedRefreshScheduler(messageLoop.TryPost, RefreshApplications,
             exception => logger.Error("Falló el refresco opcional de aplicaciones para la API local.", exception),
@@ -43,8 +45,7 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
             var watcher = new FileSystemWatcher(root)
             {
                 IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
-                EnableRaisingEvents = true
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
             };
             FileSystemEventHandler refresh = (_, args) => RequestRefresh(args.ChangeType);
             RenamedEventHandler renamed = (_, _) => RequestRefresh(WatcherChangeTypes.Renamed);
@@ -52,8 +53,9 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
             watcher.Deleted += refresh;
             watcher.Changed += refresh;
             watcher.Renamed += renamed;
-            if (benchmarkRecorder is not null) watcher.Error += OnWatcherError;
+            watcher.Error += OnWatcherError;
             watchers.Add(watcher);
+            watcher.EnableRaisingEvents = true;
         }
     }
 
@@ -105,6 +107,12 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
 
     private void OnWatcherError(object sender, ErrorEventArgs args)
     {
+        logger.Error("El observador del catálogo de aplicaciones informó un error; se solicitará un refresco completo.");
+        if (benchmarkRecorder is null)
+        {
+            refreshScheduler.Request();
+            return;
+        }
         // Error details can contain user paths. Retain only the aggregate count.
         lock (metricsGate)
         {
@@ -113,6 +121,7 @@ internal sealed class LocalApiApplicationWatcher : IDisposable
             group.AddSignal(Stopwatch.GetTimestamp());
             group.WatcherErrors++;
         }
+        refreshScheduler.Request();
     }
 
     private void BeginRefreshMetrics()

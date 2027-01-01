@@ -1,0 +1,36 @@
+name: Promotion source
+
+on:
+  pull_request:
+    branches:
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+      - ready_for_review
+
+permissions: {}
+
+jobs:
+  promotion-source-testing:
+    name: promotion-source-testing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify promotion source
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          if [[ "$HEAD_REF" != "testing" ]]; then
+            echo "Promotion to master must come from the testing branch."
+            exit 1
+          fi
+          if [[ -z "$HEAD_REPOSITORY_ID" || "$HEAD_REPOSITORY_ID" != "$BASE_REPOSITORY_ID" ]]; then
+            echo "Promotion to master must come from testing in this repository."
+            exit 1
+          fi
+          echo "Promotion source is testing in this repository."

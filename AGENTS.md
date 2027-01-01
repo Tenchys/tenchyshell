@@ -6,7 +6,7 @@
 
 ## PropÃ³sito
 
-TenchyShell es un shell para Windows 11 Pro, liviano, optimizado, modular y
+TenchyShell es un shell para Windows 11 Pro y Windows 11 LTSC, liviano, optimizado, modular y
 orientado al teclado. Su filosofÃ­a es ofrecer una sesiÃ³n diaria plenamente
 usable sin depender de `explorer.exe` como shell o interfaz principal, mantener
 compatibilidad con aplicaciones Win32 y usar `explorer.exe` exclusivamente como
@@ -27,7 +27,7 @@ recuperaciÃ³n ni a sustituir componentes de seguridad de Windows.
 Al tomar decisiones tÃ©cnicas, respetar este orden:
 
 1. Estabilidad.
-2. Compatibilidad con Windows 11 Pro.
+2. Compatibilidad con Windows 11 Pro y Windows 11 LTSC.
 3. Bajo consumo de recursos y respuesta predecible.
 4. Simplicidad y dependencias mÃ­nimas.
 5. Experiencia orientada al teclado.
@@ -43,7 +43,7 @@ cachÃ©s ni procesos auxiliares sin justificar su coste.
 
 - Lenguaje principal: C#.
 - Runtime objetivo: .NET 10.
-- Plataforma objetivo: Windows 11 Pro.
+- Plataformas objetivo: Windows 11 Pro y Windows 11 LTSC.
 - Interoperabilidad nativa: Win32 mediante P/Invoke.
 - UI: inicialmente ninguna o la mÃ­nima imprescindible; usar WPF solo para componentes sencillos posteriores.
 - DWM debe permanecer como compositor de ventanas.
@@ -86,7 +86,7 @@ La base del MVP 0.1 ya incorpora y debe conservar:
 - lanzamiento de procesos y aplicaciones configuradas;
 - integraciÃ³n con PowerToys Command Palette;
 - integraciÃ³n con el terminal configurado;
-- apertura de Yazi mediante el terminal;
+- apertura del gestor de archivos configurado, con Arke directo o Yazi mediante el terminal;
 - detecciÃ³n de la ventana activa y comando para cerrarla;
 - logout, shutdown y reboot;
 - inicio manual de `explorer.exe` como recuperaciÃ³n;
@@ -97,7 +97,8 @@ Hotkeys iniciales propuestos:
 ```text
 Ctrl + Alt + Space      Launcher mÃ­nimo de TenchyShell
 Win + Enter             Terminal
-Win + E                 Terminal + Yazi
+Ctrl + Alt + E          Arke en el perfil normal
+Win + F                 Arke en el perfil sin Explorer
 Win + B                 Navegador
 Win + Q                 Cerrar ventana activa
 Win + 1..9              Workspace 1..9 (a partir del MVP 0.2)
@@ -224,9 +225,7 @@ repetible de al menos un 10 % en procesos/hora, CPU o I/O, sin pÃ©rdida de
 frescura ni procesos hijos vivos.
 
 `AGENTS.md` forma parte del repositorio y debe mantenerse actualizado cuando
-cambie el alcance, la arquitectura o las reglas de desarrollo. `mds/` conserva
-su carÃ¡cter de documentaciÃ³n local de planificaciÃ³n y permanece excluido por
-`.gitignore`.
+cambie el alcance, la arquitectura o las reglas de desarrollo. `MDS/01.mds` y los planes de la tarea 01 se versionan. Otros planes pueden mantenerse como documentación local.
 
 El hito 0.8.17 mantiene los hooks globales de layout por defecto y aÃ±ade sÃ³lo
 instrumentaciÃ³n agregada opt-in para atribuir su coste. No se registran
@@ -310,7 +309,21 @@ La versiÃ³n central del programa para este hito es `0.8.21`.
 
 El hito 0.8.22 - Red y apertura de bandeja - queda cerrado parcialmente por aceptacion del usuario. Se completo la instrumentacion opt-in, la limpieza de alias, el resumen agregado de VPN y el texto multilinea en la bandeja. Quedan pendientes la validacion manual completa de Ethernet, Wi-Fi, VPN, errores WLAN y acciones, y el benchmark comparativo formal. No se declara mejora de rendimiento ni se autoriza cache. La version central del programa para este hito es 0.8.22.
 
-El hito 0.8.23 - primer release publico GitHub - esta en curso. Incluye todo el desarrollo acumulado hasta la fecha, aunque hitos anteriores puedan estar cerrados parcialmente. La publicacion se valida desde un arbol limpio, con suite .NET y Pester en Release, publicacion win-x64, --check, ZIP/checksum e instalador. El benchmark comparativo o la validacion manual pendientes deben quedar indicados en las notas del release sin declarar mejoras no demostradas. La version central del programa para este hito es 0.8.23.
+El hito 0.8.23 - primer release publico GitHub - se identifica por el tag v0.8.23. Incluye todo el desarrollo acumulado hasta la fecha, aunque hitos anteriores puedan estar cerrados parcialmente. La publicacion se valida desde un arbol limpio, con suite .NET y Pester en Release, publicacion win-x64, --check, ZIP/checksum e instalador. El benchmark comparativo o la validacion manual pendientes deben quedar indicados en las notas del release sin declarar mejoras no demostradas. La version central del programa para este hito era 0.8.23.
+
+El hito en curso 0.9.0 agrupa las correcciones de la tarea 01,
+documentada en [`MDS/01.mds`](MDS/01.mds). La candidata de uso diario se limita
+a Windows 11 LTSC con un monitor y Explorer disponible. La meta de una sesión
+completa sin Explorer sigue pendiente. `--without-explorer` permite probar la
+transición en un entorno aislado y aún faltan funcionalidades para considerar
+terminado ese modo. La primera corrección aborda el arranque sin Explorer,
+el cierre de procesos residuales y la recuperación de la sesión. La versión
+central del programa para este hito es 0.9.0.
+El dock incluye `exit-shell` para cerrar TenchyShell con doble confirmación.
+El cierre y Ctrl+C restauran las ventanas y recuperan Explorer si TenchyShell
+solicitó su salida al arrancar. Si la recuperación falla, el shell sigue activo
+y permite continuar usando los workspaces. Los perfiles previos reciben la
+acción en memoria sin modificar sus archivos TOML.
 
 ## ConfiguraciÃ³n
 
@@ -320,22 +333,23 @@ Ejemplo conceptual:
 
 ```toml
 [terminal]
-command = "wezterm.exe"
+command = "wt.exe"
 
 [file_manager]
-command = "yazi.exe"
+command = "%ProgramFiles%/Arke/arke.exe"
+use_terminal = false
 
 [applications]
 browser = "..."
 
 [hotkeys]
 terminal = "Win+Enter"
-files = "Win+E"
+files = "Ctrl+Alt+E"
 launcher = "Ctrl+Alt+Space"
 close_window = "Win+Q"
 ```
 
-El terminal debe poder ser Windows Terminal o WezTerm, sin acoplar la lÃ³gica central a uno concreto. WezTerm es la alternativa configurable objetivo para este proyecto.
+Windows Terminal es el terminal predeterminado. WezTerm sigue siendo configurable sin acoplar la lógica central a uno concreto.
 
 ## Seguridad, recuperaciÃ³n y pruebas
 
@@ -350,32 +364,27 @@ El terminal debe poder ser Windows Terminal o WezTerm, sin acoplar la lÃ³gica 
 
 El cambio de `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell` queda fuera del MVP y requiere una fase explÃ­cita de diseÃ±o, pruebas y recuperaciÃ³n.
 
-## CoordinaciÃ³n mediante subagentes
+## Coordinación mediante subagentes
 
-El agente principal actÃºa exclusivamente como orquestador y punto de
-comunicaciÃ³n: divide el trabajo, lo asigna a subagentes, consolida sus
+El agente principal actúa exclusivamente como orquestador y punto de
+comunicación. Divide el trabajo, lo asigna a subagentes, consolida sus
 resultados, resuelve conflictos de alcance y comunica el resultado al usuario.
-Debe delegar el trabajo del proyecto, incluida la exploraciÃ³n del repositorio,
-la creaciÃ³n y revisiÃ³n de planes, la implementaciÃ³n de hitos, las pruebas, las
-validaciones y el anÃ¡lisis.
+Debe delegar el trabajo del proyecto, incluida la exploración del repositorio,
+la planificación, la implementación, las pruebas, las validaciones y el análisis.
 
-Como regla de eficiencia de coordinaciÃ³n, los cambios triviales, de alcance
-obvio y bajo riesgo â€”por ejemplo, una lÃ­nea de configuraciÃ³n, documentaciÃ³n
-puntual o un ajuste de prueba directamente asociadoâ€” pueden realizarse
-directamente por el agente principal. Se debe delegar cuando el trabajo sea
-complejo, paralelo, de alto riesgo o requiera revisiÃ³n independiente. En todos
-los casos se deben preservar los cambios locales, validar el resultado y
-comunicarlo al usuario.
+Los planes de implementación se delegan a un subagente gpt-6.2-sol con esfuerzo
+medium. La implementación se delega a un subagente gpt-6-luna con esfuerzo high.
+La revisión de código se delega a un subagente gpt-6.2-sol con esfuerzo medium.
+Estas asignaciones se aplican también a cambios pequeños.
 
 Los subagentes asignados son agentes hoja y deben realizar directamente la
-exploraciÃ³n, implementaciÃ³n, pruebas o validaciÃ³n que se les haya asignado.
-Los agentes hoja no deben delegar nuevamente ni crear subagentes. Esta
-excepciÃ³n prevalece sobre la regla general de delegaciÃ³n: una vez asignada una
-tarea a un agente hoja, este debe ejecutarla directamente dentro del alcance
-indicado.
+exploración, planificación, implementación, revisión, pruebas o validación que
+se les haya asignado. Los agentes hoja no deben delegar nuevamente ni crear
+subagentes.
 
-Cada tarea delegada debe indicar explÃ­citamente su alcance, los archivos
-permitidos y que el subagente actÃºa como agente hoja.
+Cada tarea delegada debe indicar explícitamente su alcance, los archivos
+permitidos y que el subagente actúa como agente hoja. En todos los casos se
+deben preservar los cambios locales, validar el resultado y comunicarlo al usuario.
 
 Si no hay capacidad disponible para delegar una tarea, el agente principal debe
 esperar a que la haya o informar el bloqueo al usuario; no puede sustituir al
@@ -387,7 +396,7 @@ Antes de modificar cÃ³digo:
 
 1. Inspeccionar la estructura existente y preservar cambios del usuario.
 2. Identificar el proyecto afectado y mantener el cambio acotado.
-3. Confirmar el comportamiento esperado en Windows 11 Pro.
+3. Confirmar el comportamiento esperado en Windows 11 Pro y Windows 11 LTSC.
 4. AÃ±adir o actualizar pruebas para la lÃ³gica que no dependa de la API grÃ¡fica.
 
 Al implementar:
@@ -410,7 +419,41 @@ Un cambio estÃ¡ listo cuando compila para .NET 10, las pruebas relevantes pasa
 La definiciÃ³n de Ã©xito del proyecto sigue siendo:
 
 ```text
-Windows 11 + DWM + TenchyShell.exe + Terminal/Yazi
+Windows 11 Pro o LTSC + DWM + TenchyShell.exe + Terminal + Arke (Yazi opcional)
 funcionando de forma estable, liviana y optimizada sin depender de explorer.exe
 como shell principal, con Explorer disponible Ãºnicamente para recuperaciÃ³n.
 ```
+
+## Supervisor de sesión en 0.9.0
+
+El arranque interactivo normal utiliza un auxiliar del mismo ejecutable,
+sin instalación persistente. El auxiliar verifica el canal y registra el
+atajo de recuperación antes de la transición de Explorer. Gestiona las
+ocultaciones confirmadas y conserva las obligaciones hasta la salida real
+del host. Recibe los broadcasts de cierre de Windows en una ventana superior
+oculta. La vigilancia comprueba el despacho del loop y suspende las sondas
+durante suspensión o bloqueo de sesión. Un timeout solo produce una alerta.
+
+Las limitaciones de identidad, eventos y pérdida simultánea de ambos procesos
+se documentan en docs/USAGE.md y MDS/01-plan-supervisor.md. La validación
+interactiva en Windows 11 Pro y LTSC y las mediciones comparativas siguen
+pendientes. No se declara una mejora de rendimiento.
+
+## Retirada del centro de notificaciones en 0.9.0
+
+El centro de notificaciones, su bridge y el emisor MSIX se retiraron de la versión activa. La tabla TOML heredada `[notifications]` se ignora sin modificar perfiles existentes. Se conservan los avisos generales, la confirmación de acciones y los eventos de sesión del supervisor. Los hitos históricos que describen el centro se mantienen como referencia.
+
+## Política opcional de conflictos de hotkeys
+
+`[hotkeys].override_conflicts` es `false` por defecto. Solo el perfil personal
+lo habilita. Se intenta primero `RegisterHotKey`; únicamente un conflicto 1409
+de una acción opcional segura admite interceptación por `WH_KEYBOARD_LL`.
+Las acciones de zona admiten además Ctrl+Win+1..9 de la fila superior, sin
+modificadores adicionales, bajo las mismas condiciones de opt-in y error 1409.
+La recuperación obligatoria y Alt+Tab conservan sus rutas independientes.
+El hook deja pasar modificadores, AltGr y eventos inyectados. No registra
+teclas ni reinyecta teclas del usuario. Tras despachar el primer down físico
+interceptado con Win, envía una liberación sintética 0xFF marcada para evitar
+Inicio, siguiendo PowerToys. Un fallo de SendInput por UIPI u otra causa no
+cambia el despacho ni provoca reintentos. Las limitaciones de Win y la
+validación manual se describen en docs/USAGE.md y docs/MANUAL_TESTING.md.

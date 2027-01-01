@@ -9,6 +9,7 @@ namespace TenchyShell.Win32;
 
 public sealed class NetworkService : INetworkService
 {
+    private readonly SemaphoreSlim networkOperationGate = new(1, 1);
     private const uint WlanClientVersion = 2;
     private const int WlanInterfaceInfoListHeaderSize = 8;
     private const int WlanAvailableNetworkIncludeAllAdhocProfiles = 0x00000001;
@@ -149,12 +150,14 @@ public sealed class NetworkService : INetworkService
 
     public NetworkOperationResult OpenWifiSettings(string? ssid) => OpenSettings("ms-settings:network-wifi");
 
-    public NetworkOperationResult ConnectWifi(string ssid) => RunNetsh("wlan", "connect", $"name={ssid}");
+    public Task<NetworkOperationResult> ConnectWifiAsync(string ssid, CancellationToken cancellationToken = default) =>
+        RunNetshAsync(new[] { "wlan", "connect", $"name={ssid}" }, false, cancellationToken);
 
-    public NetworkOperationResult DisconnectWifi() => RunNetsh("wlan", "disconnect");
+    public Task<NetworkOperationResult> DisconnectWifiAsync(CancellationToken cancellationToken = default) =>
+        RunNetshAsync(new[] { "wlan", "disconnect" }, false, cancellationToken);
 
-    public NetworkOperationResult SetInterfaceEnabled(string interfaceName, bool enabled) =>
-        RunNetsh(new[] { "interface", "set", "interface", $"name={interfaceName}", $"admin={(enabled ? "enabled" : "disabled")}" }, elevated: true);
+    public Task<NetworkOperationResult> SetInterfaceEnabledAsync(string interfaceName, bool enabled, CancellationToken cancellationToken = default) =>
+        RunNetshAsync(new[] { "interface", "set", "interface", $"name={interfaceName}", $"admin={(enabled ? "enabled" : "disabled")}" }, true, cancellationToken);
 
     private static NetworkInterfaceSnapshot CreateInterfaceSnapshot(NetworkInterface networkInterface)
     {
@@ -178,50 +181,26 @@ public sealed class NetworkService : INetworkService
 
     private static NetworkOperationResult OpenSettings(string uri)
     {
-        try
-        {
-            // ShellExecute(ms-settings:...) puede depender de Explorer. Lanzamos
-            // SystemSettings.exe directamente para que el shell siga vivo sin Explorer.
-            var settingsExecutable = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                "ImmersiveControlPanel",
-                "SystemSettings.exe");
-            if (!File.Exists(settingsExecutable))
-            {
-                return NetworkOperationResult.Failure("No se encontró SystemSettings.exe; no se usará Explorer como fallback.");
-            }
-
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = settingsExecutable,
-                Arguments = uri,
-                UseShellExecute = false,
-                WorkingDirectory = Path.GetDirectoryName(settingsExecutable)!
-            });
-            return NetworkOperationResult.Success();
-        }
-        catch (Exception exception)
-        {
-            return NetworkOperationResult.Failure($"No se pudo abrir la configuración de red: {exception.Message}");
-        }
+        var result = WindowsSettingsLauncher.Open(uri);
+        return result.Succeeded
+            ? NetworkOperationResult.Success()
+            : NetworkOperationResult.Failure($"No se pudo abrir la configuración de red: {result.Error}");
     }
 
-    private static NetworkOperationResult RunNetsh(params string[] arguments)
+    private async Task<NetworkOperationResult> RunNetshAsync(string[] arguments, bool elevated, CancellationToken cancellationToken)
     {
-        return RunNetsh(arguments, elevated: false);
-    }
-
-    private static NetworkOperationResult RunNetsh(string[] arguments, bool elevated)
-    {
+        if (!await networkOperationGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return NetworkOperationResult.Failure("Ya hay una operación de red en curso.");
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var startInfo = new ProcessStartInfo
             {
-                FileName = "netsh.exe",
+                FileName = Path.Combine(Environment.SystemDirectory, "netsh.exe"),
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
+                RedirectStandardOutput = false,
+                RedirectStandardError = false
             };
             if (elevated)
             {
@@ -232,12 +211,45 @@ public sealed class NetworkService : INetworkService
                 startInfo.RedirectStandardError = false;
             }
             foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
-            Process.Start(startInfo);
-            return NetworkOperationResult.Success();
+            // ShellExecute puede esperar al diálogo de elevación; no debe bloquear el message loop.
+            using var process = await Task.Run(() => Process.Start(startInfo), cancellationToken).ConfigureAwait(false);
+            if (process is null)
+                return NetworkOperationResult.Failure("No se pudo iniciar la operación de red.");
+            return await WaitForNetworkExitAsync(async token =>
+            {
+                await process.WaitForExitAsync(token).ConfigureAwait(false);
+                return process.ExitCode;
+            }, TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
             return NetworkOperationResult.Failure($"No se pudo ejecutar la operación de red: {exception.Message}");
+        }
+        finally
+        {
+            networkOperationGate.Release();
+        }
+    }
+
+    internal static async Task<NetworkOperationResult> WaitForNetworkExitAsync(
+        Func<CancellationToken, Task<int>> waitForExit,
+        TimeSpan deadline,
+        CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(deadline);
+        try
+        {
+            var exitCode = await waitForExit(timeout.Token).ConfigureAwait(false);
+            return exitCode == 0
+                ? NetworkOperationResult.Success()
+                : NetworkOperationResult.Failure($"La operación de red terminó con código {exitCode}.");
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            return NetworkOperationResult.Failure(cancellationToken.IsCancellationRequested
+                ? "Se canceló la espera de la operación de red; el proceso podría continuar."
+                : "La operación de red excedió el tiempo de espera; el proceso podría continuar.");
         }
     }
 

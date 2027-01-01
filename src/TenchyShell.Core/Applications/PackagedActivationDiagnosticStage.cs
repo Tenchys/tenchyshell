@@ -6,5 +6,6 @@ public enum PackagedActivationDiagnosticStage
     InputValidation,
     CoInitializeEx,
     CoCreateInstance,
-    ActivateApplication
+    ActivateApplication,
+    DirectSettingsLaunch
 }

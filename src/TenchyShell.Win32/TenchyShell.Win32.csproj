@@ -3,6 +3,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>TenchyShell.Win32</RootNamespace>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

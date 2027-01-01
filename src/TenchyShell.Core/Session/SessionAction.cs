@@ -4,5 +4,6 @@ public enum SessionAction
 {
     Logout,
     Shutdown,
-    Restart
+    Restart,
+    ExitShell
 }

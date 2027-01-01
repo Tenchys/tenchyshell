@@ -32,23 +32,19 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
         }
 
         var command = ResolvePath(item.Command, workingDirectory);
-        using var process = new Process
+        var startInfo = new ProcessStartInfo
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = command,
-                WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Environment.CurrentDirectory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            },
-            EnableRaisingEvents = true
+            FileName = command,
+            WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Environment.CurrentDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
         };
 
         foreach (var argument in item.Arguments)
         {
-            process.StartInfo.ArgumentList.Add(ResolvePath(argument, workingDirectory));
+            startInfo.ArgumentList.Add(ResolvePath(argument, workingDirectory));
         }
 
         // The service also owns its refresh lifetime, but keeping a runner-local
@@ -60,27 +56,22 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
             executionTimeout.Token);
         var executionToken = executionCancellation.Token;
         var stopwatch = Stopwatch.StartNew();
+        ContainedProcess? contained = null;
 
         try
         {
-            if (!process.Start())
-            {
-                benchmarkRecorder?.RecordPeriodicExecutionMetrics(PeriodicExecutionMetrics.Completed(
-                    "system_tray", succeeded: false, durationMilliseconds: stopwatch.ElapsedMilliseconds));
-                return SystemTrayScriptOutputResult.Failure(
-                    $"No se pudo iniciar '{item.Command}'.",
-                    SystemTrayScriptExecutionOutcome.StartFailed);
-            }
+            contained = ContainedProcess.Start(startInfo);
+            var process = contained.Process;
 
-            using (executionToken.Register(() => TryKill(process)))
+            using (executionToken.Register(() => TryTerminate(contained)))
             {
                 // Draining both pipes continues after the retained output reaches
                 // its cap, so a noisy child cannot block on either redirected pipe.
-                var outputTask = ReadLimitedAsync(process.StandardOutput, MaximumOutputBytes);
-                var errorTask = ReadLimitedAsync(process.StandardError, MaximumOutputBytes);
+                var outputTask = ReadLimitedAsync(contained.StandardOutput, MaximumOutputBytes, executionToken);
+                var errorTask = ReadLimitedAsync(contained.StandardError, MaximumOutputBytes, executionToken);
                 await process.WaitForExitAsync(executionToken).ConfigureAwait(false);
-                var output = await outputTask.ConfigureAwait(false);
-                var error = await errorTask.ConfigureAwait(false);
+                var output = await outputTask.WaitAsync(executionToken).ConfigureAwait(false);
+                var error = await errorTask.WaitAsync(executionToken).ConfigureAwait(false);
                 if (process.ExitCode != 0)
                 {
                     RecordCompletedMetrics(false);
@@ -123,8 +114,11 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
         }
         catch (OperationCanceledException)
         {
-            TryKill(process);
-            await AwaitExitQuietly(process).ConfigureAwait(false);
+            if (contained is not null)
+            {
+                TryTerminate(contained);
+                await AwaitExitQuietly(contained.Process).ConfigureAwait(false);
+            }
             benchmarkRecorder?.RecordPeriodicExecutionMetrics(PeriodicExecutionMetrics.Completed(
                 "system_tray",
                 succeeded: false,
@@ -145,10 +139,14 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
                 $"No se pudo ejecutar el script: {exception.Message}",
                 SystemTrayScriptExecutionOutcome.ExecutionError);
         }
+        finally
+        {
+            contained?.Dispose();
+        }
 
         void RecordCompletedMetrics(bool succeeded)
         {
-            var resources = ProcessResourceSampler.Capture(process);
+            var resources = ProcessResourceSampler.Capture(contained!.Process);
             benchmarkRecorder?.RecordPeriodicExecutionMetrics(
                 PeriodicExecutionMetrics.Completed(
                     "system_tray",
@@ -172,14 +170,11 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
         return File.Exists(candidate) ? candidate : value;
     }
 
-    private static void TryKill(Process process)
+    private static void TryTerminate(ContainedProcess process)
     {
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            process.Terminate();
         }
         catch
         {
@@ -187,7 +182,7 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
         }
     }
 
-    private static async Task<LimitedOutput> ReadLimitedAsync(StreamReader reader, int maximumBytes)
+    private static async Task<LimitedOutput> ReadLimitedAsync(StreamReader reader, int maximumBytes, CancellationToken cancellationToken)
     {
         var builder = new StringBuilder();
         var bytes = 0;
@@ -196,7 +191,7 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
 
         while (true)
         {
-            var count = await reader.ReadAsync(buffer).ConfigureAwait(false);
+            var count = await reader.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (count == 0) break;
 
             var chunk = new string(buffer, 0, count);
@@ -226,12 +221,13 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
     {
         try
         {
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         }
         catch (InvalidOperationException)
         {
             // The process was not started.
         }
+        catch (TimeoutException) { }
     }
 
     private sealed record LimitedOutput(string Value, bool Truncated)

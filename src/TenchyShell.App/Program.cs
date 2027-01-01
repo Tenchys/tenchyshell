@@ -16,10 +16,22 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--session-supervisor")
+            return SessionSupervisor.Run();
+
         if (HasArgument(args, "--help") || HasArgument(args, "-h"))
         {
             PrintUsage();
             return 0;
+        }
+
+        var withoutExplorer = HasArgument(args, "--without-explorer");
+        var forceExplorerResidual = HasArgument(args, "--force-explorer-residual");
+        var explorerForceError = ValidateExplorerForceArguments(args);
+        if (explorerForceError is not null)
+        {
+            Console.Error.WriteLine(explorerForceError);
+            return 1;
         }
 
         if (!TryGetOptionalArgumentValue(args, "--session-id", out var requestedSessionId, out var sessionIdError))
@@ -55,9 +67,7 @@ internal static class Program
 
         var launchIndex = Array.FindIndex(args, argument => argument.Equals("--launch", StringComparison.OrdinalIgnoreCase));
         var sessionIndex = Array.FindIndex(args, argument => argument.Equals("--session", StringComparison.OrdinalIgnoreCase));
-        var withoutExplorer = args.Any(argument => argument.Equals("--without-explorer", StringComparison.OrdinalIgnoreCase));
         var automatedBenchmark = HasArgument(args, "--automated-benchmark");
-        var testNotification = HasArgument(args, "--test-notification");
         var checkOnly = HasArgument(args, "--check");
         var withoutTui = HasArgument(args, "--without-tui");
         var keepSplash = HasArgument(args, "--keep-splash");
@@ -99,18 +109,6 @@ internal static class Program
 
         logger.ConsoleEnabled = result.Configuration.Logging.Console;
         logger.MetricsEnabled = result.Configuration.Benchmark.Enabled;
-
-        if (testNotification && !result.Configuration.Benchmark.Enabled)
-        {
-            Console.Error.WriteLine("--test-notification requiere [benchmark] enabled = true.");
-            return 1;
-        }
-
-        if (testNotification && !result.Configuration.Notifications.Enabled)
-        {
-            Console.Error.WriteLine("--test-notification requiere [notifications] enabled = true.");
-            return 1;
-        }
 
         var diagnostics = StartupDiagnostics.Run(
             result.Configuration,
@@ -219,6 +217,10 @@ internal static class Program
             using (legacyInstanceGuard!)
             using (instanceGuard!)
             {
+                using var supervisor = !automatedBenchmark && packagedDiagnostic is null &&
+                    !exitAfterSeconds.HasValue
+                    ? SupervisorClient.Start(result.Configuration.Hotkeys.Recovery)
+                    : null;
                 startupProgress?.ReportStarted(
                     StartupModule.CoreServices,
                     "Inicializando servicios principales y lanzamiento de procesos");
@@ -230,10 +232,29 @@ internal static class Program
                     effectiveConfigurationPath: effectiveConfigurationPath,
                     sessionId: runId,
                     suppressLiveBenchmark: automatedBenchmark,
-                    startupProgress: startupProgress);
+                    startupProgress: startupProgress,
+                    allowForcedExplorerTermination: forceExplorerResidual,
+                    supervisor: supervisor,
+                    showStartupHotkeyNotice: StartupHotkeyNotice.ShouldShow(
+                        automatedBenchmark, packagedDiagnostic is not null, exitAfterSeconds.HasValue));
                 startupProgress?.ReportCompleted(StartupModule.CoreServices);
-                return shell.Run(exitAfterSeconds, testNotification, packagedDiagnostic);
+                var exitCode = shell.Run(exitAfterSeconds, packagedDiagnostic);
+                shell.Dispose();
+                // PrepareExit solo reserva el cierre. La orden final se emite después
+                // de liberar los recursos del shell y únicamente si Run terminó bien.
+                if (exitCode == 0 && supervisor is not null && !supervisor.CompleteExit())
+                    logger.Info("No se confirmó el cierre final al supervisor; se conservará la recuperación si corresponde.");
+                return exitCode;
             }
+        }
+        catch (StartupRecoveryHotkeyException exception)
+        {
+            startupProgress?.Close();
+            startupSplash?.Dispose();
+            logger.Error(exception.Message, exception);
+            Console.Error.WriteLine(exception.Message);
+            StartupNoticeWindow.ShowFatalRecoveryError(exception.Hotkey);
+            return 1;
         }
         catch (Exception exception)
         {
@@ -336,6 +357,22 @@ internal static class Program
         return true;
     }
 
+    internal static string? ValidateExplorerForceArguments(string[] args)
+    {
+        if (!HasArgument(args, "--force-explorer-residual")) return null;
+
+        if (HasArgument(args, "--without-explorer") &&
+            !HasArgument(args, "--automated-benchmark") &&
+            !HasArgument(args, "--check") && !HasArgument(args, "--tui") &&
+            !HasArgument(args, "--launch") && !HasArgument(args, "--session") &&
+            !HasArgument(args, "--diagnose-packaged"))
+        {
+            return null;
+        }
+
+        return "--force-explorer-residual requiere --without-explorer en un arranque interactivo y no se admite en diagnósticos ni benchmarks automatizados.";
+    }
+
     private static bool HasArgument(IEnumerable<string> args, string argument) =>
         args.Any(value => value.Equals(argument, StringComparison.OrdinalIgnoreCase));
 
@@ -401,20 +438,20 @@ internal static class Program
         Console.WriteLine("  TenchyShell.exe --check [config.toml]");
         Console.WriteLine("  TenchyShell.exe --launch terminal|files|browser [config.toml]");
         Console.WriteLine("  TenchyShell.exe --without-explorer [config.toml]");
+        Console.WriteLine("  TenchyShell.exe --without-explorer --force-explorer-residual [config.toml]");
         Console.WriteLine("  TenchyShell.exe --without-tui [config.toml]");
         Console.WriteLine("  TenchyShell.exe --keep-splash [config.toml]");
         Console.WriteLine("  TenchyShell.exe --tui <config.toml>");
         Console.WriteLine("  TenchyShell.exe --exit-after-seconds N [config.toml]");
         Console.WriteLine("  TenchyShell.exe --session-id ID ... (uso interno de diagnóstico)");
         Console.WriteLine("  TenchyShell.exe --diagnose-packaged <AUMID> [--diagnose-packaged <AUMID> ...] [--activation-context in-process|local-server|both] --exit-after-seconds N [config.toml]");
-        Console.WriteLine("  TenchyShell.exe --test-notification [config.toml]");
         Console.WriteLine("  TenchyShell.exe --automated-benchmark --without-explorer --exit-after-seconds N [config.toml]");
         Console.WriteLine("  TenchyShell.exe --session logout|shutdown|restart --confirm [config.toml]");
         Console.WriteLine();
         Console.WriteLine("--check valida dependencias y configuración sin registrar hotkeys ni cerrar Explorer.");
         Console.WriteLine("--without-explorer registra primero los hotkeys y solo debe usarse en una VM o usuario secundario.");
+        Console.WriteLine("--force-explorer-residual autoriza un único cierre forzado del Explorer original si permanece residual; no se admite con benchmarks automatizados.");
         Console.WriteLine("--exit-after-seconds cierra limpiamente una sesión de benchmark o integración.");
-        Console.WriteLine("--test-notification muestra una tarjeta local; requiere benchmark y notificaciones habilitados.");
         Console.WriteLine("--automated-benchmark exige un cierre acotado y no restaura Explorer al terminar; la recuperación es manual.");
         Console.WriteLine("--without-tui inicia el shell sin abrir la TUI; --tui ejecuta la interfaz dentro del terminal.");
         Console.WriteLine("--keep-splash mantiene el splash visible al terminar el arranque; haz clic sobre él para cerrarlo.");

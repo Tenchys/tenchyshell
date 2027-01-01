@@ -1,270 +1,459 @@
 # Configuración de ejemplo para TenchyShell.
 # Modifica los valores y reinicia TenchyShell para aplicarlos.
+# Los booleanos TOML son true o false. Para rutas con barras inversas se pueden
+# usar comillas simples, por ejemplo 'C:\Apps\app.exe'.
 
+# Terminal para sesiones y comandos de consola.
 [terminal]
-command = "wezterm-gui.exe"
-file_manager_arguments = "start --always-new-process --"
+# Ejecutable de terminal por nombre o ruta. Para WezTerm usa wezterm-gui.exe y ajusta los argumentos.
+command = "wt.exe"
+# Argumentos de terminal antes del gestor cuando use_terminal es true. Se separan por espacios y se añade el comando del gestor al final. Para WezTerm puede usarse start --always-new-process --.
+file_manager_arguments = "-w new new-tab"
+# Intérprete que sustituye a {shell} al ejecutar comandos, por ejemplo powershell.exe o pwsh.exe.
 command_shell = "powershell.exe"
-command_arguments = "start --always-new-process -- {shell} -NoExit -Command"
+# Argumentos separados por espacios para ejecutar comandos. {shell} se sustituye por command_shell y el comando se añade al final. Para WezTerm puede usarse start --always-new-process -- {shell} -NoExit -Command.
+command_arguments = "-w new new-tab {shell} -NoExit -Command"
 
+# Administrador de archivos de la acción de archivos.
 [file_manager]
-command = "yazi.exe"
+# Ejecutable del gestor por nombre o ruta. Se expanden variables de entorno como %ProgramFiles%. Para Arke indica su ruta; para Yazi usa yazi.exe.
+command = "explorer.exe"
+# false abre el gestor directamente. true lo abre mediante la terminal, útil para Yazi. Si se omite se conserva el comportamiento anterior mediante terminal.
+use_terminal = false
 
+# Configuración del launcher y de la acción externa del dock.
 [launcher]
+# true habilita el launcher y su atajo si OPTIONALS.application_search también está activo.
 enabled = true
+# Ejecutable de la paleta externa para la acción launcher del dock. Vacío deja esa acción sin ejecutable; el atajo abre el buscador integrado si está habilitado.
 command = ""
 
+# Aplicaciones externas del shell.
 [applications]
+# Ejecutable del navegador por nombre o ruta. Se inicia sin argumentos adicionales.
 browser = "msedge.exe"
 
+# Interruptores generales de componentes opcionales. Esta tabla distingue mayúsculas.
 [OPTIONALS]
-# Superficies opcionales de TenchyShell. Reinicia el shell tras modificar estos valores.
+# true permite el panel de estado y su atajo si status_panel.enabled está activo. false los deshabilita.
 dock = true
+# true permite el catálogo y la búsqueda del launcher. false deshabilita su superficie y atajo.
 application_search = true
 
+# Panel de estado autoocultable.
 [status_panel]
+# true habilita el panel si OPTIONALS.dock está activo. dock.enabled controla el menú del dock y el panel sigue disponible.
 enabled = true
+# Combinación para mostrar u ocultar el panel. Obligatoria si está habilitado.
 hotkey = "Ctrl+Alt+S"
+# Ancho en píxeles. Entero mayor que 0. Con el menú activo el mínimo es 300 px.
 width = 220
+# Alto en píxeles. Entero mayor que 0. La altura crece según el contenido del menú.
 height = 96
+# Zona de activación junto al borde en píxeles. Entero no negativo.
 edge_zone = 4
+# Actualmente solo primary, el monitor principal.
 monitor = "primary"
 
+# Selector de ventanas del workspace actual.
 [window_switcher]
+# true habilita el selector y su atajo; false los deshabilita.
 enabled = true
+# Combinación para abrir el selector. Obligatoria si está habilitado. Alt+Tab tiene una ruta especial y puede competir con Windows.
 hotkey = "Alt+Tab"
+# Ancho en píxeles. Entero mayor que 0.
 width = 680
+# Alto en píxeles. Entero mayor que 0.
 height = 420
+# Título visible. {workspace} se reemplaza por el número del workspace actual.
 title_format = "TenchyShell — Workspace {workspace}"
 
+# Bandeja propia.
 [system_tray]
+# true registra el atajo de la bandeja; false lo omite. La bandeja sigue accesible desde el panel o el dock.
 enabled = true
+# Combinación para abrir la bandeja. Obligatoria si enabled es true.
 hotkey = "Ctrl+Alt+T"
+# Ancho en píxeles. Entero mayor que 0.
 width = 420
+# Alto en píxeles. Entero mayor que 0.
 height = 280
 
+# Selector de métodos de entrada habilitados en Windows. No instala idiomas.
 [input_language]
-# Muestra y activa solamente los idiomas y distribuciones ya habilitados en Windows.
+# true permite mostrar y activar métodos de entrada habilitados en Windows; false deshabilita el selector.
 enabled = true
+# Nombre visible del selector. No puede quedar vacío si está habilitado.
 title = "Idioma"
-# "short" muestra ES/EN; "full" muestra el nombre informado por Windows.
+# short muestra abreviaturas como ES/EN; full muestra el nombre informado por Windows.
 label_format = "short"
-# Opcional. Vacío deja el selector accesible desde la bandeja propia.
+# Atajo opcional para abrir el selector. Vacío evita registrar un atajo propio; puede abrirse desde el dock.
 hotkey = ""
 
+# Selector de imágenes de fondo.
 [wallpaper]
+# true habilita el selector de fondos; false lo deshabilita.
 enabled = true
-# Vacío usa la carpeta Imágenes del usuario. También admite %USERPROFILE% y rutas absolutas.
+# Carpeta de imágenes. Vacío usa Imágenes del usuario. Admite rutas absolutas y variables de entorno como %USERPROFILE%.
 folder = ""
+# Lista de extensiones, por ejemplo .jpg o .png. Se normalizan a minúsculas y se añade el punto si falta. Una lista vacía usa las extensiones integradas.
 extensions = [".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff"]
+# Selector de monitor reservado. Actualmente el servicio de fondos no consulta esta opción.
 monitor = "all"
 
-# Captura diagnósticos detallados de una sesión real. Los archivos pueden incluir
-# títulos de ventana y comandos iniciados por TenchyShell; no los compartas sin revisarlos.
+# Telemetría optativa de una sesión real.
 [benchmark]
+# true activa la captura optativa, con uso de CPU y disco. Puede incluir títulos de ventanas y comandos. Revisa los archivos antes de compartirlos.
 enabled = false
+# Solo se admite detailed cuando la captura está activa.
 capture_profile = "detailed"
+# Intervalo de muestreo en segundos, de 1 a 3600 con captura activa.
 sample_interval_seconds = 10
+# Retención en días, de 1 a 365 con captura activa.
 retention_days = 14
+# Límite de almacenamiento en MB, de 16 a 4096 con captura activa.
 max_storage_mb = 256
 
+# Salida adicional de los logs persistentes.
 [logging]
-# Duplica el log persistente en stdout/stderr para capturas externas.
+# true duplica los logs persistentes en stdout/stderr para diagnósticos; false mantiene solo el archivo.
 console = false
 
-# Requiere instalar y autorizar el bridge MSIX opcional de notificaciones.
-[notifications]
-enabled = false
-
-# API local opcional para YASB. Usa un Named Pipe sólo del usuario actual.
+# API local para clientes como YASB. El named pipe está restringido al usuario y la sesión actuales.
 [api]
+# true habilita la API local por named pipe de la sesión actual; false evita iniciar el servidor.
 enabled = true
 
-# TUI integrada. Usa --without-tui para diagnóstico o recuperación.
+# Interfaz de texto integrada.
 [tui]
+# true habilita la TUI integrada; false la deshabilita. --without-tui permite iniciar sin ella.
 enabled = true
+# Título visible de la TUI. No puede estar vacío si está habilitada.
 title = "TenchyShell"
 
-[[tui.widgets]]
-id = "terminal"
-title = "Terminal configurado"
-type = "configuration"
-source = "terminal.command"
-
-[[tui.widgets]]
-id = "hint"
-title = "Atajo de terminal"
-type = "configuration"
-source = "hotkeys.terminal"
-
-# Ejemplo seguro de comando externo, ejecutado sólo al actualizar el widget.
+# Repite [[tui.widgets]] para añadir widgets. Ejemplo de lectura, adapta la carpeta antes de descomentar:
 # [[tui.widgets]]
 # id = "branch"
 # title = "Rama Git"
 # type = "command"
 # command = "git.exe"
 # arguments = ["-C", ".", "branch", "--show-current"]
+# Tiempo máximo del proceso en ms, de 100 a 60000.
 # timeout_ms = 1500
+# Límite de salida en bytes, de 64 a 1048576.
 # max_output_bytes = 4096
+# Intervalo en ms, de 0 a 3600000. 0 evita actualizaciones periódicas.
 # update_ms = 0
-
-# Los elementos definidos aquí sustituyen la lista integrada de ejemplo.
-# Un elemento sin command es estático; uno con command se actualiza mediante JSON.
-[[system_tray.items]]
+[[tui.widgets]]
+# Identificador único del widget, obligatorio.
 id = "terminal"
+# Título visible obligatorio.
+title = "Terminal configurado"
+# static muestra texto fijo en source; configuration consulta una opción; command ejecuta un proceso. config y external son alias de configuration y command.
+type = "configuration"
+# Texto para static o clave para configuration. Ejemplos de claves válidas son terminal.command, terminal.shell, file_manager.command, applications.browser, hotkeys.terminal y configuration.path. Obligatorio en ambos tipos.
+source = "terminal.command"
+
+[[tui.widgets]]
+# Identificador único del widget, obligatorio.
+id = "hint"
+# Título visible obligatorio.
+title = "Atajo de terminal"
+# static muestra texto fijo en source; configuration consulta una opción; command ejecuta un proceso. config y external son alias de configuration y command.
+type = "configuration"
+# Texto para static o clave para configuration. Ejemplos de claves válidas son terminal.command, terminal.shell, file_manager.command, applications.browser, hotkeys.terminal y configuration.path. Obligatorio en ambos tipos.
+source = "hotkeys.terminal"
+
+# Una lista no vacía de [[system_tray.items]] reemplaza la base. Se añaden entradas integradas como ventanas minimizadas, fondos e idioma cuando corresponde.
+# Los identificadores especiales network, wallpaper, input-language y minimized-windows abren funciones integradas.
+# El JSON puede indicar state (ok, warning, error o unknown) y action. Si action es null o falta se usa open.
+[[system_tray.items]]
+# Identificador único obligatorio, usado también para asociar acciones.
+id = "terminal"
+# Nombre visible obligatorio.
 title = "Terminal"
+# Texto inicial o fijo. El script puede sustituirlo mediante text en su JSON.
 text = "Abrir terminal configurado"
+# Descripción de respaldo si falta text. No abre una ventana emergente. La red sustituye text y tooltip con su estado.
 tooltip = "Terminal"
 
 [[system_tray.items]]
+# Identificador único obligatorio, usado también para asociar acciones.
 id = "files"
-title = "Yazi"
+# Nombre visible obligatorio.
+title = "Explorador de archivos"
+# Texto inicial o fijo. El script puede sustituirlo mediante text en su JSON.
 text = "Abrir administrador de archivos"
-tooltip = "Yazi"
+# Descripción de respaldo si falta text. No abre una ventana emergente. La red sustituye text y tooltip con su estado.
+tooltip = "Explorador de archivos"
 
 [[system_tray.items]]
+# Identificador único obligatorio, usado también para asociar acciones.
 id = "browser"
+# Nombre visible obligatorio.
 title = "Navegador"
+# Texto inicial o fijo. El script puede sustituirlo mediante text en su JSON.
 text = "Abrir navegador configurado"
+# Descripción de respaldo si falta text. No abre una ventana emergente. La red sustituye text y tooltip con su estado.
 tooltip = "Navegador"
 
 [[system_tray.items]]
+# Identificador único obligatorio, usado también para asociar acciones.
 id = "network"
+# Nombre visible obligatorio.
 title = "Red"
+# Texto inicial o fijo. El script puede sustituirlo mediante text en su JSON.
 text = "Consultando estado..."
+# Descripción de respaldo si falta text. No abre una ventana emergente. La red sustituye text y tooltip con su estado.
 tooltip = "Estado de las interfaces de red"
 
 [[system_tray.items]]
+# Identificador único obligatorio, usado también para asociar acciones.
 id = "mouse-battery"
+# Nombre visible obligatorio.
 title = "Mouse"
+# Texto inicial o fijo. El script puede sustituirlo mediante text en su JSON.
 text = "Consultando..."
+# Descripción de respaldo si falta text. No abre una ventana emergente. La red sustituye text y tooltip con su estado.
 tooltip = "Batería del mouse"
+# Ruta de respaldo si icon está ausente o vacío. Las rutas relativas se resuelven respecto a la configuración.
 default_icon = "assets/mouse.ico"
+# Ejecutable opcional que devuelve JSON con text, tooltip, icon, state y action. Sin command la entrada es estática.
 command = "powershell.exe"
+# Argumentos individuales del proceso. Vacía u omitida no añade argumentos. -ExecutionPolicy Bypass omite la política de ejecución para este proceso; úsalo solo con scripts de confianza.
 arguments = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/mouse-battery.example.ps1"]
+# Intervalo de actualización en milisegundos, de 250 a 600000. Predeterminado 5000.
 interval_ms = 5000
+# Tiempo máximo del script en milisegundos, de 100 a 60000. Predeterminado 1500.
 timeout_ms = 1500
 
+# Las acciones usan [system_tray.actions."<id>".<acción>]. El id corresponde a la entrada y la acción al nombre devuelto por el script.
 [system_tray.actions."mouse-battery".open]
+# Ejecutable de la acción open para mouse-battery. Obligatorio; se ejecuta al seleccionar la acción.
 command = "powershell.exe"
+# Lista de argumentos individuales. El ejemplo abre PowerShell de forma interactiva. Revisa el comando antes de usarlo.
 arguments = ["-NoProfile", "-Command", "Write-Host 'Configura aquí la acción del mouse' -ForegroundColor Cyan; Read-Host 'Enter para cerrar'"]
 
+# Distribución de ventanas por zonas.
 [layout]
-# Habilita el layout de ventanas. El preset 1x2 significa 1 fila y 2 columnas.
+# true habilita zonas y sus atajos; false los deshabilita.
 enabled = true
+# Número máximo de zonas por monitor, de 1 a 9.
 max_zones = 9
+# Solo 1x2, una fila y dos columnas. Se usa como distribución de respaldo.
 default_preset = "1x2"
-# Tamaño de los números del overlay como porcentaje del lado menor del monitor.
-# 4.0 produce una etiqueta grande y proporcional en distintas resoluciones.
+# Altura de las etiquetas del overlay como porcentaje del lado menor del área de trabajo. Mayor que 0 y hasta 25.
 zone_number_size_percent = 4.0
 
-# Las coordenadas son relativas al área de trabajo y van de 0.0 a 1.0.
-# monitor = "*" aplica a todos los monitores sin layout específico.
-# También puedes usar monitor = "primary" o un identificador exacto como
-# monitor = '\\.\DISPLAY2' para definir un layout por monitor.
+# Repite [[layout.zones]] por zona. Las coordenadas parten de la esquina superior izquierda del área de trabajo.
 [[layout.zones]]
+# * se aplica cuando no hay zonas específicas; primary selecciona el principal. También admite un identificador exacto como '\\.\DISPLAY2'. Las coincidencias exactas tienen prioridad.
 monitor = "*"
+# Número de zona entre 1 y max_zones. Único para cada valor de monitor.
 number = 1
+# Borde izquierdo entre 0 y 1 del ancho del área de trabajo.
 left = 0.0
+# Borde superior entre 0 y 1 del alto del área de trabajo.
 top = 0.0
+# Borde derecho entre 0 y 1 del ancho. Debe ser mayor que left.
 right = 0.5
+# Borde inferior entre 0 y 1 del alto. Debe ser mayor que top. Las zonas del mismo monitor no pueden superponerse.
 bottom = 1.0
 
 [[layout.zones]]
+# * se aplica cuando no hay zonas específicas; primary selecciona el principal. También admite un identificador exacto como '\\.\DISPLAY2'. Las coincidencias exactas tienen prioridad.
 monitor = "*"
+# Número de zona entre 1 y max_zones. Único para cada valor de monitor.
 number = 2
+# Borde izquierdo entre 0 y 1 del ancho del área de trabajo.
 left = 0.5
+# Borde superior entre 0 y 1 del alto del área de trabajo.
 top = 0.0
+# Borde derecho entre 0 y 1 del ancho. Debe ser mayor que left.
 right = 1.0
+# Borde inferior entre 0 y 1 del alto. Debe ser mayor que top. Las zonas del mismo monitor no pueden superponerse.
 bottom = 1.0
 
+# Atajos globales. Usa Ctrl (o Control), Alt, Shift y Win (o Windows), separados por +, y una tecla: letra, dígito, Space, Enter, Tab, Left/Right/Up/Down o F1..F24. Salvo Tab y F1..F24 se exige un modificador. Evita combinaciones reservadas.
 [hotkeys]
+# false evita interceptar atajos ajenos. true permite un hook solo ante error 1409 para acciones opcionales seguras, incluidas zonas Ctrl+Win+1..9. No cambia recuperación ni Alt+Tab. Windows puede impedir la interceptación.
+override_conflicts = false
+# Abre la terminal configurada.
 terminal = "Ctrl+Alt+Enter"
+# Abre el gestor de archivos configurado.
 files = "Ctrl+Alt+E"
+# Abre el launcher si está habilitado.
 launcher = "Ctrl+Alt+Space"
+# Abre el navegador configurado.
 browser = "Ctrl+Alt+B"
+# Solicita cerrar la ventana activa.
 close_window = "Ctrl+Alt+Q"
+# Inicia Explorer como recuperación. Conserva un atajo válido y disponible.
 recovery = "Ctrl+Alt+Shift+E"
 
+# Atajos para cambiar de workspace o mover la ventana activa a otro.
 [hotkeys.workspaces]
+# Cambia al workspace 1.
 switch_1 = "Ctrl+Alt+1"
+# Cambia al workspace 2.
 switch_2 = "Ctrl+Alt+2"
+# Cambia al workspace 3.
 switch_3 = "Ctrl+Alt+3"
+# Cambia al workspace 4.
 switch_4 = "Ctrl+Alt+4"
+# Cambia al workspace 5.
 switch_5 = "Ctrl+Alt+5"
+# Cambia al workspace 6.
 switch_6 = "Ctrl+Alt+6"
+# Cambia al workspace 7.
 switch_7 = "Ctrl+Alt+7"
+# Cambia al workspace 8.
 switch_8 = "Ctrl+Alt+8"
+# Cambia al workspace 9.
 switch_9 = "Ctrl+Alt+9"
+# Mueve la ventana activa al workspace 1.
 move_1 = "Ctrl+Alt+Shift+1"
+# Mueve la ventana activa al workspace 2.
 move_2 = "Ctrl+Alt+Shift+2"
+# Mueve la ventana activa al workspace 3.
 move_3 = "Ctrl+Alt+Shift+3"
+# Mueve la ventana activa al workspace 4.
 move_4 = "Ctrl+Alt+Shift+4"
+# Mueve la ventana activa al workspace 5.
 move_5 = "Ctrl+Alt+Shift+5"
+# Mueve la ventana activa al workspace 6.
 move_6 = "Ctrl+Alt+Shift+6"
+# Mueve la ventana activa al workspace 7.
 move_7 = "Ctrl+Alt+Shift+7"
+# Mueve la ventana activa al workspace 8.
 move_8 = "Ctrl+Alt+Shift+8"
+# Mueve la ventana activa al workspace 9.
 move_9 = "Ctrl+Alt+Shift+9"
 
+# Atajos para operar sobre la ventana activa.
 [hotkeys.window]
+# Mueve la ventana activa hacia la izquierda.
 move_left = "Ctrl+Alt+Left"
+# Mueve la ventana activa hacia la derecha.
 move_right = "Ctrl+Alt+Right"
+# Mueve la ventana activa hacia arriba.
 move_up = "Ctrl+Alt+Up"
+# Mueve la ventana activa hacia abajo.
 move_down = "Ctrl+Alt+Down"
+# Aumenta el tamaño de la ventana activa.
 resize_grow = "Ctrl+Alt+Shift+Right"
+# Reduce el tamaño de la ventana activa.
 resize_shrink = "Ctrl+Alt+Shift+Left"
+# Maximiza la ventana activa.
 maximize = "Ctrl+Alt+M"
+# Restaura el tamaño de la ventana activa.
 restore = "Ctrl+Alt+R"
+# Navega el foco entre ventanas.
 focus = "Ctrl+Alt+F"
 
+# Atajos para colocar ventanas en zonas y mostrar la guía al arrastrar.
 [hotkeys.layout]
-# Cada hotkey coloca la ventana activa en la zona con el mismo número.
+# Coloca la ventana activa en la zona 1, si existe.
 zone_1 = "Ctrl+Win+1"
+# Coloca la ventana activa en la zona 2, si existe.
 zone_2 = "Ctrl+Win+2"
+# Coloca la ventana activa en la zona 3, si existe.
 zone_3 = "Ctrl+Win+3"
+# Coloca la ventana activa en la zona 4, si existe.
 zone_4 = "Ctrl+Win+4"
+# Coloca la ventana activa en la zona 5, si existe.
 zone_5 = "Ctrl+Win+5"
+# Coloca la ventana activa en la zona 6, si existe.
 zone_6 = "Ctrl+Win+6"
+# Coloca la ventana activa en la zona 7, si existe.
 zone_7 = "Ctrl+Win+7"
+# Coloca la ventana activa en la zona 8, si existe.
 zone_8 = "Ctrl+Win+8"
+# Coloca la ventana activa en la zona 9, si existe.
 zone_9 = "Ctrl+Win+9"
-# Modificadores usados durante el arrastre para mostrar el overlay.
+# Debe ser un texto no vacío. La guía al arrastrar usa Ctrl+Shift de forma fija y actualmente ignora este valor.
 drag_modifier = "Ctrl+Shift"
 
-# Opcional: si se omite [dock] se conserva el catálogo integrado.
+# Menú del dock propio. Si se omite la lista de categorías se usa el catálogo integrado.
 [dock]
+# true habilita el menú del dock; false lo deshabilita. El panel de estado sigue disponible.
 enabled = true
 
+# Repite [[dock.categories]] por categoría. Una lista personalizada sustituye la integrada.
+# La sesión y las acciones recovery y exit-shell pueden añadirse automáticamente si faltan.
 [[dock.categories]]
+# Identificador único de categoría. Se admiten equipo, aplicaciones y sesion.
 id = "equipo"
+# Nombre visible obligatorio.
 title = "Equipo"
+# Orden entero positivo y único entre categorías. Los números menores aparecen primero.
 order = 10
+# true muestra la categoría; false la oculta. Por defecto true.
 visible = true
 
+# Repite [[dock.categories.items]] para cada elemento de la categoría inmediatamente anterior.
 [[dock.categories.items]]
+# Identificador del elemento. Debe ser una acción integrada permitida y único dentro de la categoría.
 id = "network"
+# Nombre visible obligatorio.
 title = "Red"
+# Acción integrada: network, wallpaper, input-language, windows, terminal, files, browser, launcher, logout, shutdown, restart, recovery o exit-shell. Las acciones de sesión requieren doble confirmación.
 action = "network"
+# true muestra el elemento; false lo oculta. Por defecto true.
 visible = true
 
 [[dock.categories]]
+# Identificador único de categoría. Se admiten equipo, aplicaciones y sesion.
 id = "aplicaciones"
+# Nombre visible obligatorio.
 title = "Aplicaciones"
+# Orden entero positivo y único entre categorías. Los números menores aparecen primero.
 order = 20
+# true muestra la categoría; false la oculta. Por defecto true.
 visible = true
 
 [[dock.categories.items]]
+# Identificador del elemento. Debe ser una acción integrada permitida y único dentro de la categoría.
 id = "terminal"
+# Nombre visible obligatorio.
 title = "Terminal"
+# Acción integrada: network, wallpaper, input-language, windows, terminal, files, browser, launcher, logout, shutdown, restart, recovery o exit-shell. Las acciones de sesión requieren doble confirmación.
 action = "terminal"
 
 [[dock.categories]]
+# Identificador único de categoría. Se admiten equipo, aplicaciones y sesion.
 id = "sesion"
+# Nombre visible obligatorio.
 title = "Sesión"
+# Orden entero positivo y único entre categorías. Los números menores aparecen primero.
 order = 30
+# true muestra la categoría; false la oculta. Por defecto true.
 visible = true
 
 [[dock.categories.items]]
+# Identificador del elemento. Debe ser una acción integrada permitida y único dentro de la categoría.
+id = "exit-shell"
+# Nombre visible obligatorio.
+title = "Cerrar TenchyShell"
+# Acción integrada: network, wallpaper, input-language, windows, terminal, files, browser, launcher, logout, shutdown, restart, recovery o exit-shell. Las acciones de sesión requieren doble confirmación.
+action = "exit-shell"
+
+[[dock.categories.items]]
+# Identificador del elemento. Debe ser una acción integrada permitida y único dentro de la categoría.
 id = "shutdown"
+# Nombre visible obligatorio.
 title = "Apagar"
+# Acción integrada: network, wallpaper, input-language, windows, terminal, files, browser, launcher, logout, shutdown, restart, recovery o exit-shell. Las acciones de sesión requieren doble confirmación.
 action = "shutdown"
+
+# Las capturas se copian al portapapeles y se guardan como PNG en una carpeta local.
+[screenshots]
+# true habilita capturas y atajos; false los deshabilita.
+enabled = true
+# Atajo para seleccionar una región. Requiere una combinación válida si está habilitado.
+region_hotkey = "Alt+S"
+# Atajo para capturar todos los monitores. Requiere una combinación válida si está habilitado.
+full_hotkey = "Alt+Shift+S"
+# Ruta absoluta de unidad local con una subcarpeta para los PNG. Se expanden variables como %LOCALAPPDATA%.
+# Los segmentos tras la raíz son relativos a ella y no admiten . ni .., rutas de red ni variables sin resolver. No puede quedar vacía.
+directory = "%LOCALAPPDATA%/TenchyShell/Screenshots"

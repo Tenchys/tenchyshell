@@ -71,7 +71,7 @@ $browserNames = @("brave", "chrome", "firefox", "msedge", "opera")
 $toolNames = @("wezterm", "wezterm-gui", "yazi")
 $wezTermNames = @("wezterm", "wezterm-gui")
 $scenarioNames = if ($Scenario -eq "TenchyShell") { @("tenchyshell", "minimalshell") } else { @("explorer") }
-$auxiliaryNames = @("tenchyshell", "minimalshell", "tenchyshell.notificationbridge", "tenchyshellnotificationbridge")
+$auxiliaryNames = @("tenchyshell", "minimalshell")
 $contaminationExclusions = @(
     "idle", "dwm", "system", "shellexperiencehost", "startmenuexperiencehost",
     "searchhost", "textinputhost", "runtimebroker", "applicationframehost"
@@ -134,6 +134,9 @@ public static class TenchyShellBenchmarkInput
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
     private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
 
     [DllImport("user32.dll")]
@@ -145,11 +148,14 @@ public static class TenchyShellBenchmarkInput
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr window);
 
-    public static bool TrySendQuit(IntPtr window)
+    public static bool TrySendQuit(IntPtr window, uint expectedProcessId)
     {
-        if (window == IntPtr.Zero || !SetForegroundWindow(window)) return false;
+        uint processId;
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out processId) == 0 ||
+            processId != expectedProcessId || !SetForegroundWindow(window)) return false;
         Thread.Sleep(150);
-        if (GetForegroundWindow() != window) return false;
+        if (GetForegroundWindow() != window || GetWindowThreadProcessId(window, out processId) == 0 ||
+            processId != expectedProcessId) return false;
         const byte Q = 0x51;
         const uint KeyUp = 0x0002;
         keybd_event(Q, 0, 0, UIntPtr.Zero);
@@ -248,8 +254,10 @@ function Get-GitMetadata {
     $commit = $null
     $dirty = $null
     try {
-        $commit = (& git -c "safe.directory=$safeRepoRoot" -C $repoRoot rev-parse HEAD 2>$null)
-        $dirty = [bool](& git -c "safe.directory=$safeRepoRoot" -C $repoRoot status --porcelain 2>$null)
+        $value = & git -c "safe.directory=$safeRepoRoot" -C $repoRoot rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $value -match '^[0-9a-fA-F]{40}$') { $commit = [string]$value }
+        $status = @(& git -c "safe.directory=$safeRepoRoot" -C $repoRoot status --porcelain 2>$null)
+        if ($LASTEXITCODE -eq 0) { $dirty = $status.Count -gt 0 }
     } catch {
         # El benchmark tambien puede ejecutarse desde una publicacion sin Git.
     }
@@ -479,6 +487,19 @@ function Get-ToolRootProcesses {
     return @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $toolIds })
 }
 
+function Test-WorkflowIdentity($Candidate, [int]$ExpectedProcessId, [int]$ExpectedSessionId, [datetime]$StartedAt, [string]$WorkflowClass) {
+    if ($null -eq $Candidate -or [int]$Candidate.ProcessId -ne $ExpectedProcessId -or
+        [int]$Candidate.SessionId -ne $ExpectedSessionId -or
+        $null -eq $Candidate.CreationDate) { return $false }
+    $name = Get-NormalizedProcessName $Candidate.Name
+    if ($wezTermNames -notcontains $name) { return $false }
+    # CIM creation timestamps have microsecond precision, while Process.StartTime
+    # is a FILETIME. Compare at that shared precision.
+    if ([Math]::Abs(([datetime]$Candidate.CreationDate).ToUniversalTime().Ticks - $StartedAt.ToUniversalTime().Ticks) -gt 10) { return $false }
+    $classPattern = '(?:^|\s)--class\s+(?:"' + [regex]::Escape($WorkflowClass) + '"|' + [regex]::Escape($WorkflowClass) + ')(?=\s|$)'
+    return [string]$Candidate.CommandLine -cmatch $classPattern
+}
+
 function Get-Sample(
     [hashtable]$PreviousCpu,
     [hashtable]$PreviousReadBytes,
@@ -675,7 +696,9 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
     $workflowLaunched = $false
     $workflowCloseRequested = $false
     $workflowVerified = $false
-    $workflowClass = "TenchyShellBenchmark-$collectorProcessId-$repetition"
+    $workflowClass = "TenchyShellBenchmark-$([Guid]::NewGuid().ToString('N'))"
+    $workflowProcess = $null
+    $workflowStartedAt = $null
     $stressLogPath = Join-Path $env:LOCALAPPDATA "TenchyShell\logs\tenchyshell.log"
     $stressLogOffset = if (Test-Path -LiteralPath $stressLogPath -PathType Leaf) {
         (Get-Item -LiteralPath $stressLogPath).Length
@@ -696,7 +719,8 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
                 $separatorIndex = [Array]::IndexOf([string[]]$ToolArguments, "--")
                 if ($separatorIndex -lt 1) { throw "ToolArguments debe contener '--' despues de las opciones de 'start'." }
                 $launchArguments = @($ToolArguments[0..($separatorIndex - 1)]) + @("--class", $workflowClass) + @($ToolArguments[$separatorIndex..($ToolArguments.Count - 1)])
-                Start-Process -FilePath $ToolCommand -ArgumentList $launchArguments | Out-Null
+                $workflowProcess = Start-Process -FilePath $ToolCommand -ArgumentList $launchArguments -PassThru
+                $workflowStartedAt = $workflowProcess.StartTime
                 $events.Add([ordered]@{ action = "LaunchWezTermYazi"; scheduledSecond = $WorkflowLaunchSecond; emittedAtSecond = $elapsedSeconds; wezTermClass = $workflowClass })
                 Write-Host "[$WorkflowLaunchSecond s] WezTerm/Yazi iniciado por el workflow."
             } catch {
@@ -708,25 +732,20 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
         if ($Phase -eq "CommonWorkflow" -and -not $workflowCloseRequested -and $elapsedSeconds -ge $WorkflowCloseSecond) {
             $targetProcessId = $null
             try {
-                $windows = @(Get-ToolRootProcesses | Where-Object {
-                    -not (@($initialToolIds) -contains [int]$_.Id) -and
-                    $wezTermNames -contains (Get-NormalizedProcessName $_.ProcessName) -and
-                    $_.MainWindowHandle -ne [IntPtr]::Zero
-                })
-                if ($windows.Count -ne 1) { throw "Se esperaba una ventana nueva de WezTerm y se encontraron $($windows.Count)." }
-                $targetProcessId = [int]$windows[0].Id
-                if (-not [TenchyShellBenchmarkInput]::TrySendQuit($windows[0].MainWindowHandle)) {
-                    if (-not $AllowExistingToolsForSmoke -or -not $windows[0].CloseMainWindow()) {
-                        throw "No se pudo confirmar el foco exclusivo de la ventana de prueba."
-                    }
+                if ($null -eq $workflowProcess -or $null -eq $workflowStartedAt -or $workflowProcess.HasExited) {
+                    throw "No se pudo identificar el proceso original del workflow."
+                }
+                $workflowProcess.Refresh()
+                $candidate = Get-CimInstance Win32_Process -Filter "ProcessId=$($workflowProcess.Id)" -ErrorAction Stop
+                if (-not (Test-WorkflowIdentity $candidate $workflowProcess.Id $collectorSessionId $workflowStartedAt $workflowClass)) {
+                    throw "La ventana no pertenece al proceso iniciado por este workflow."
+                }
+                $targetProcessId = [int]$workflowProcess.Id
+                if (-not [TenchyShellBenchmarkInput]::TrySendQuit($workflowProcess.MainWindowHandle, [uint32]$targetProcessId)) {
+                    throw "No se pudo confirmar el foco exclusivo de la ventana de prueba."
                 }
             } catch {
-                if ($AllowExistingToolsForSmoke -and $null -ne $targetProcessId) {
-                    try { Stop-Process -Id $targetProcessId -Force -ErrorAction SilentlyContinue } catch { }
-                    Write-Warning "Smoke: se limpió el PID de workflow $targetProcessId tras fallar el foco dirigido."
-                } else {
-                    Add-Reason $runReasons "No se pudo solicitar a Yazi un cierre dirigido: $($_.Exception.Message)"
-                }
+                Add-Reason $runReasons "No se pudo solicitar a Yazi un cierre dirigido: $($_.Exception.Message)"
             }
             $events.Add([ordered]@{ action = "RequestYaziQuit"; scheduledSecond = $WorkflowCloseSecond; emittedAtSecond = $elapsedSeconds; wezTermClass = $workflowClass; targetProcessId = $targetProcessId })
             Write-Host "[$WorkflowCloseSecond s] Salida normal de Yazi solicitada en la ventana dirigida."
@@ -736,14 +755,8 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
         if ($Phase -eq "CommonWorkflow" -and -not $workflowVerified -and $elapsedSeconds -ge $WorkflowVerifyClosedSecond) {
             $remainingTools = @(Get-ToolRootProcesses | Where-Object { -not (@($initialToolIds) -contains [int]$_.Id) })
             if ($remainingTools.Count -gt 0) {
-                if ($AllowExistingToolsForSmoke) {
-                    foreach ($remainingTool in $remainingTools) {
-                        try { Stop-Process -Id ([int]$remainingTool.Id) -Force -ErrorAction SilentlyContinue } catch { }
-                    }
-                    Write-Warning "Smoke: se limpiaron $($remainingTools.Count) procesos de workflow que no terminaron a tiempo."
-                } else {
-                    Add-Reason $runReasons "WezTerm/Yazi no termino dentro del plazo; no se forzo su cierre."
-                }
+                Add-Reason $runReasons "Hay procesos WezTerm/Yazi nuevos al vencer el plazo; se requiere revisar su pertenencia y cierre."
+                Write-Warning "Se conservaron $($remainingTools.Count) procesos nuevos. Revisa manualmente los procesos del workflow."
             }
             $events.Add([ordered]@{ action = "VerifyToolsClosed"; scheduledSecond = $WorkflowVerifyClosedSecond; emittedAtSecond = $elapsedSeconds; remainingProcessCount = $remainingTools.Count })
             $workflowVerified = $true
@@ -843,6 +856,7 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
         $samples.Add($sample)
     }
     $stopwatch.Stop()
+    if ($null -ne $workflowProcess) { $workflowProcess.Dispose() }
     foreach ($reason in $runReasons) { Add-Reason $captureReasons "Repeticion ${repetition}: $reason" }
     $runs.Add([ordered]@{
         repetition = $repetition
@@ -861,7 +875,7 @@ for ($repetition = 1; $repetition -le $Repetitions; $repetition++) {
 $result = [ordered]@{
     schemaVersion = $schemaVersion
     batchId = $BatchId
-    official = -not [bool]$SmokeTest
+    official = $false
     valid = $captureReasons.Count -eq 0
     invalidReasons = @($captureReasons)
     scenario = $Scenario

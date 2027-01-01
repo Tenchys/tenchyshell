@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using TenchyShell.Core.Configuration;
 using TenchyShell.Core.Logging;
@@ -19,10 +21,12 @@ public sealed class LiveBenchmarkRecorder : IDisposable
     private readonly bool suppressed;
     private readonly object syncRoot = new();
     private readonly string sessionId;
+    private readonly string writerId = Guid.NewGuid().ToString("N");
     private readonly Dictionary<string, DateTimeOffset> lastSampledEventAt = new(StringComparer.Ordinal);
     private Timer? timer;
     private bool disposed;
     private bool sessionEnded;
+    private bool quotaReported;
 
     public LiveBenchmarkRecorder(
         BenchmarkConfiguration configuration,
@@ -44,7 +48,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
 
     public string SessionId => sessionId;
 
-    public bool IsEnabled => configuration.Enabled && !suppressed && !disposed;
+    public bool IsEnabled => configuration.Enabled && !suppressed && !disposed && !sessionEnded;
 
     public void Start()
     {
@@ -52,7 +56,6 @@ public sealed class LiveBenchmarkRecorder : IDisposable
         try
         {
             Directory.CreateDirectory(directory);
-            Prune();
             Record("session_started", new { profile = configuration.CaptureProfile });
             var interval = TimeSpan.FromSeconds(configuration.SampleIntervalSeconds);
             timer = new Timer(_ => CaptureSample(), null, interval, interval);
@@ -87,7 +90,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
         {
             lock (syncRoot)
             {
-                if (disposed) return false;
+                if (disposed || sessionEnded) return false;
 
                 var now = DateTimeOffset.UtcNow;
                 var interval = TimeSpan.FromSeconds(configuration.SampleIntervalSeconds);
@@ -96,7 +99,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
                     return false;
                 }
 
-                WriteUnsafe(new { timestamp = now, sessionId, type = "event", name = eventName, details });
+                if (!WriteUnsafe(new { timestamp = now, sessionId, type = "event", name = eventName, details })) return false;
                 lastSampledEventAt[eventName] = now;
                 return true;
             }
@@ -205,51 +208,6 @@ public sealed class LiveBenchmarkRecorder : IDisposable
         });
     }
 
-    /// <summary>Publica solo agregados de operaciones del historial de notificaciones.</summary>
-    public void RecordNotificationCenterMetrics(NotificationCenterMetricsSnapshot metrics)
-    {
-        Record("notification_center_metrics", new
-        {
-            addCount = NonNegative(metrics.AddCount),
-            addTotalMilliseconds = NonNegative(metrics.AddTotalMilliseconds),
-            addAllocatedBytes = NonNegative(metrics.AddAllocatedBytes),
-            addMaximumMilliseconds = NonNegative(metrics.AddMaximumMilliseconds),
-            addMaximumAllocatedBytes = NonNegative(metrics.AddMaximumAllocatedBytes),
-            addDurationP95Milliseconds = NonNegative(metrics.AddDurationP95Milliseconds),
-            getActiveCount = NonNegative(metrics.GetActiveCount),
-            getActiveTotalMilliseconds = NonNegative(metrics.GetActiveTotalMilliseconds),
-            getActiveAllocatedBytes = NonNegative(metrics.GetActiveAllocatedBytes),
-            getActiveMaximumMilliseconds = NonNegative(metrics.GetActiveMaximumMilliseconds),
-            getActiveMaximumAllocatedBytes = NonNegative(metrics.GetActiveMaximumAllocatedBytes),
-            getActiveDurationP95Milliseconds = NonNegative(metrics.GetActiveDurationP95Milliseconds),
-            removeCount = NonNegative(metrics.RemoveCount),
-            removeTotalMilliseconds = NonNegative(metrics.RemoveTotalMilliseconds),
-            removeAllocatedBytes = NonNegative(metrics.RemoveAllocatedBytes),
-            removeMaximumMilliseconds = NonNegative(metrics.RemoveMaximumMilliseconds),
-            removeMaximumAllocatedBytes = NonNegative(metrics.RemoveMaximumAllocatedBytes),
-            removeDurationP95Milliseconds = NonNegative(metrics.RemoveDurationP95Milliseconds),
-            trimCalls = NonNegative(metrics.TrimCalls),
-            trimmedItems = NonNegative(metrics.TrimmedItems)
-        });
-    }
-
-    /// <summary>Publica solo agregados del pintado de tarjetas y lectura de sus iconos.</summary>
-    public void RecordNotificationSurfaceMetrics(NotificationSurfaceMetricsSnapshot metrics)
-    {
-        Record("notification_surface_metrics", new
-        {
-            repaints = NonNegative(metrics.Repaints),
-            iconDecodeAttempts = NonNegative(metrics.IconDecodeAttempts),
-            totalIconDecodeDurationMilliseconds = NonNegative(metrics.TotalIconDecodeDurationMilliseconds),
-            maximumIconDecodeDurationMilliseconds = NonNegative(metrics.MaximumIconDecodeDurationMilliseconds),
-            totalPaintDurationMilliseconds = NonNegative(metrics.TotalPaintDurationMilliseconds),
-            maximumPaintDurationMilliseconds = NonNegative(metrics.MaximumPaintDurationMilliseconds),
-            p95PaintDurationMilliseconds = NonNegative(metrics.P95PaintDurationMilliseconds),
-            iconBytesPresentedToDecoder = NonNegative(metrics.IconBytesPresentedToDecoder),
-            iconBytesWritten = NonNegative(metrics.IconBytesWritten)
-        });
-    }
-
     /// <summary>
     /// Publica solo contadores y duraciones agregadas de una enumeraci?n de
     /// red. No incluye SSID, nombres, rutas, HWND, t?tulos ni datos de sesi?n.
@@ -269,6 +227,25 @@ public sealed class LiveBenchmarkRecorder : IDisposable
             interfaceEnumerationDurationMilliseconds = NonNegative(metrics.InterfaceEnumerationDurationMilliseconds),
             wifiEnumerationDurationMilliseconds = NonNegative(metrics.WifiEnumerationDurationMilliseconds),
             hasError = metrics.HasError
+        });
+    }
+
+    public void RecordScreenshotResources(ScreenshotResourceMode mode, string phase, string outcome,
+        ScreenshotResourceSnapshot? snapshot)
+    {
+        Record("screenshot_resource_metrics", new
+        {
+            mode = mode.ToString().ToLowerInvariant(),
+            phase,
+            outcome,
+            privateBytes = snapshot?.PrivateBytes,
+            workingSetBytes = snapshot?.WorkingSetBytes,
+            heapBytes = snapshot?.HeapBytes,
+            committedBytes = snapshot?.CommittedBytes,
+            fragmentedBytes = snapshot?.FragmentedBytes,
+            gen2Collections = snapshot?.Gen2Collections,
+            gdiObjects = snapshot?.GdiObjects,
+            userObjects = snapshot?.UserObjects
         });
     }
 
@@ -348,41 +325,94 @@ public sealed class LiveBenchmarkRecorder : IDisposable
     {
         lock (syncRoot)
         {
-            if (disposed) return;
+            if (disposed || sessionEnded) return;
             WriteUnsafe(record);
         }
     }
 
-    private void WriteUnsafe(object record)
+    private bool WriteUnsafe(object record)
     {
         Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, $"live-{DateTime.UtcNow:yyyyMMdd}.jsonl");
-        // Varias instancias opt-in (por ejemplo, TUI y el shell en pruebas)
-        // pueden coincidir en el archivo diario. El bloqueo propio protege una
-        // instancia; compartir lectura/escritura evita que una segunda sesión
-        // falle solo por abrir el mismo NDJSON.
-        lock (fileWriteLocks.GetOrAdd(path, static _ => new object()))
+        using var directoryLock = AcquireDirectoryLock();
+        var path = Path.Combine(directory, $"live-{DateTime.UtcNow:yyyyMMdd}-{writerId}.jsonl");
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(record) + "\n");
+        var total = GetTelemetryFiles().Sum(file => file.Length);
+        var limit = configuration.MaxStorageMb * 1024L * 1024L;
+        if (bytes.LongLength > limit || total > limit - bytes.LongLength)
         {
-            using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            using var writer = new StreamWriter(stream);
-            writer.WriteLine(JsonSerializer.Serialize(record));
+            if (!quotaReported)
+            {
+                quotaReported = true;
+                try { logger.Error("Cuota de telemetría live agotada; se omitirán registros hasta que exista espacio disponible."); }
+                catch { /* La telemetría no debe interrumpir la sesión. */ }
+            }
+            return false;
         }
+        if (quotaReported)
+        {
+            try { logger.Info("Hay espacio disponible; se reanudó la escritura de telemetría live."); }
+            catch { /* La telemetría no debe interrumpir la sesión. */ }
+            quotaReported = false;
+        }
+        var markerPath = path + ".owner";
+        var exists = File.Exists(path);
+        if (exists && !HasMatchingOwnerMarker(new FileInfo(path)))
+            throw new IOException("No se pudo confirmar la propiedad del archivo de telemetría.");
+        using var stream = new FileStream(path, exists ? FileMode.Open : FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+        if (!exists)
+        {
+            using var marker = new StreamWriter(new FileStream(markerPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read));
+            marker.Write(File.GetCreationTimeUtc(path).Ticks.ToString(CultureInfo.InvariantCulture));
+        }
+        var initialLength = stream.Length;
+        stream.Position = initialLength;
+        try
+        {
+            stream.Write(bytes);
+            stream.Flush();
+        }
+        catch
+        {
+            try { stream.SetLength(initialLength); }
+            catch (IOException) { }
+            throw;
+        }
+        return true;
     }
 
-    private void Prune()
+    private IEnumerable<FileInfo> GetTelemetryFiles()
     {
-        var files = new DirectoryInfo(directory).GetFiles("live-*.jsonl").OrderBy(file => file.LastWriteTimeUtc).ToList();
-        var cutoff = DateTime.UtcNow.Date.AddDays(-configuration.RetentionDays);
-        foreach (var file in files.Where(file => file.LastWriteTimeUtc < cutoff)) file.Delete();
+        return new DirectoryInfo(directory).EnumerateFiles("live-*.jsonl")
+            .Where(file => (file.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                (file.Name.Length == 19 || (file.Name.Length == 52 && file.Name[13] == '-' &&
+                    Guid.TryParseExact(file.Name.AsSpan(14, 32), "N", out _))) &&
+                DateTime.TryParseExact(file.Name.AsSpan(5, 8), "yyyyMMdd", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out _));
+    }
 
-        files = new DirectoryInfo(directory).GetFiles("live-*.jsonl").OrderBy(file => file.LastWriteTimeUtc).ToList();
-        var limit = configuration.MaxStorageMb * 1024L * 1024L;
-        var total = files.Sum(file => file.Length);
-        foreach (var file in files)
+    private static bool HasMatchingOwnerMarker(FileInfo file)
+    {
+        var marker = new FileInfo(file.FullName + ".owner");
+        if (!marker.Exists || marker.Length > 64 || (marker.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+        return long.TryParse(File.ReadAllText(marker.FullName), NumberStyles.None, CultureInfo.InvariantCulture, out var ticks)
+            && ticks == file.CreationTimeUtc.Ticks;
+    }
+
+    private FileStream AcquireDirectoryLock()
+    {
+        var path = Path.GetFullPath(Path.Combine(directory, ".live-writer.lock"));
+        var localLock = fileWriteLocks.GetOrAdd(path, static _ => new object());
+        var started = Stopwatch.StartNew();
+        lock (localLock)
         {
-            if (total <= limit) break;
-            total -= file.Length;
-            file.Delete();
+            while (true)
+            {
+                try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                catch (IOException) when (started.Elapsed < TimeSpan.FromMilliseconds(50))
+                {
+                    Thread.Sleep(5);
+                }
+            }
         }
     }
 

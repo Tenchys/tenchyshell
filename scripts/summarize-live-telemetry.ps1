@@ -11,6 +11,58 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Read-SharedLines([string]$Path) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $reader = $null
+    try {
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        $buffer = [char[]]::new(4096)
+        $line = [Text.StringBuilder]::new()
+        while (($count = $reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $chunk = [string]::new($buffer, 0, $count)
+            $start = 0
+            while (($end = $chunk.IndexOf("`n", $start)) -ge 0) {
+                [void]$line.Append($chunk.Substring($start, $end - $start))
+                [pscustomobject]@{ Text = $line.ToString().TrimEnd("`r"); Complete = $true }
+                [void]$line.Clear()
+                $start = $end + 1
+            }
+            [void]$line.Append($chunk.Substring($start))
+        }
+        if ($line.Length -gt 0) { [pscustomobject]@{ Text = $line.ToString(); Complete = $false } }
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        $stream.Dispose()
+    }
+}
+
+function Read-LogEntries([string]$Path) {
+    # Las excepciones ocupan varias líneas y el identificador aparece al final.
+    $header = '^(?<timestamp>\d{4}-\d{2}-\d{2}T[^\s]+) \[(?<level>[A-Z]+)\] (?<message>.*)$'
+    $current = $null
+    $message = [Text.StringBuilder]::new()
+    $partial = $false
+    Read-SharedLines $Path | ForEach-Object {
+        if (-not $_.Complete) { $partial = $true; return }
+        $match = [regex]::Match($_.Text, $header)
+        if ($match.Success) {
+            if ($null -ne $current) {
+                [pscustomobject]@{ Timestamp = $current.Timestamp; Level = $current.Level; Message = $message.ToString() }
+            }
+            $current = [pscustomobject]@{ Timestamp = $match.Groups["timestamp"].Value; Level = $match.Groups["level"].Value }
+            [void]$message.Clear()
+            [void]$message.Append($match.Groups["message"].Value)
+        } elseif ($null -ne $current) {
+            [void]$message.AppendLine()
+            [void]$message.Append($_.Text)
+        }
+    }
+    if ($null -ne $current -and -not $partial) {
+        [pscustomobject]@{ Timestamp = $current.Timestamp; Level = $current.Level; Message = $message.ToString() }
+    }
+}
+
 function ConvertTo-Timestamp($Value) {
     if ($null -eq $Value) { return $null }
     try { return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture) }
@@ -69,42 +121,42 @@ if (-not (Test-Path -LiteralPath $LiveDirectory -PathType Container)) {
 $liveFiles = @(Get-ChildItem -LiteralPath $LiveDirectory -File -Filter "live-*.jsonl" | Sort-Object Name)
 if ($liveFiles.Count -eq 0) { throw "No se encontraron archivos JSONL en '$LiveDirectory'." }
 
-# Por defecto se identifica la última sesión desde el archivo más reciente y se
-# recorren sólo los días contiguos que la contienen. El historial completo queda
-# reservado para una sesión solicitada explícitamente.
+# Puede haber varios archivos por día y sesión, así que el orden por nombre no
+# identifica el último evento ni garantiza archivos contiguos por sesión.
 if ([string]::IsNullOrWhiteSpace($SessionId)) {
     $latestRecord = $null
     foreach ($file in @($liveFiles | Sort-Object Name -Descending)) {
-        foreach ($line in [IO.File]::ReadLines($file.FullName)) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        Read-SharedLines $file.FullName | ForEach-Object {
+            $entry = $_
+            if (-not $entry.Complete) { return }
+            $line = $entry.Text
+            if ([string]::IsNullOrWhiteSpace($line)) { return }
             try { $record = $line | ConvertFrom-Json }
-            catch { continue }
+            catch { return }
             $timestamp = ConvertTo-Timestamp $record.timestamp
-            if ($null -eq $timestamp -or [string]::IsNullOrWhiteSpace([string]$record.sessionId)) { continue }
+            if ($null -eq $timestamp -or [string]::IsNullOrWhiteSpace([string]$record.sessionId)) { return }
             if ($null -eq $latestRecord -or $timestamp -gt $latestRecord.Timestamp) {
                 $latestRecord = [pscustomobject]@{ Timestamp = $timestamp; SessionId = [string]$record.sessionId }
             }
         }
-        if ($null -ne $latestRecord) { break }
     }
     if ($null -eq $latestRecord) { throw "No se encontraron sesiones válidas en '$LiveDirectory'." }
     $SessionId = $latestRecord.SessionId
 
     $filesToRead = [Collections.Generic.List[IO.FileInfo]]::new()
-    $foundSession = $false
     foreach ($file in @($liveFiles | Sort-Object Name -Descending)) {
         $containsSession = $false
-        foreach ($line in [IO.File]::ReadLines($file.FullName)) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        Read-SharedLines $file.FullName | ForEach-Object {
+            $entry = $_
+            if (-not $entry.Complete -or $containsSession) { return }
+            $line = $entry.Text
+            if ([string]::IsNullOrWhiteSpace($line)) { return }
             try { $record = $line | ConvertFrom-Json }
-            catch { continue }
-            if ([string]$record.sessionId -eq $SessionId) { $containsSession = $true; break }
+            catch { return }
+            if ([string]$record.sessionId -ceq $SessionId) { $containsSession = $true }
         }
         if ($containsSession) {
             $filesToRead.Add($file)
-            $foundSession = $true
-        } elseif ($foundSession) {
-            break
         }
     }
 } else {
@@ -113,26 +165,28 @@ if ([string]::IsNullOrWhiteSpace($SessionId)) {
 }
 
 $invalidJsonLines = 0
+$pendingLines = 0
 $samples = [Collections.Generic.List[object]]::new()
 $eventCounts = @{}
 $enumerationDurations = [Collections.Generic.List[double]]::new()
 $anomalies = [Collections.Generic.List[object]]::new()
 $fileLoggerMetrics = $null
-$notificationCenterMetrics = $null
-$notificationSurfaceMetrics = $null
 $sessionFirst = $null
 $sessionLast = $null
 
 # Conservar sólo las muestras de la sesión y agregados de eventos.
 foreach ($file in $filesToRead) {
-    foreach ($line in [IO.File]::ReadLines($file.FullName)) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    Read-SharedLines $file.FullName | ForEach-Object {
+        $entry = $_
+        if (-not $entry.Complete) { $pendingLines++; return }
+        $line = $entry.Text
+        if ([string]::IsNullOrWhiteSpace($line)) { return }
         try { $record = $line | ConvertFrom-Json }
-        catch { $invalidJsonLines++; continue }
+        catch { $invalidJsonLines++; return }
         $timestamp = ConvertTo-Timestamp $record.timestamp
         $recordSessionId = [string]$record.sessionId
-        if ($null -eq $timestamp -or [string]::IsNullOrWhiteSpace($recordSessionId)) { $invalidJsonLines++; continue }
-        if ($recordSessionId -ne $SessionId) { continue }
+        if ($null -eq $timestamp -or [string]::IsNullOrWhiteSpace($recordSessionId)) { $invalidJsonLines++; return }
+        if ($recordSessionId -cne $SessionId) { return }
         if ($null -eq $sessionFirst -or $timestamp -lt $sessionFirst) { $sessionFirst = $timestamp }
         if ($null -eq $sessionLast -or $timestamp -gt $sessionLast) { $sessionLast = $timestamp }
         if ([string]$record.type -eq "sample" -and $null -ne $record.process) {
@@ -144,10 +198,10 @@ foreach ($file in $filesToRead) {
                 Threads = [double]$record.process.threads
                 TotalProcessorTimeMs = [double]$record.process.totalProcessorTimeMs
             })
-            continue
+            return
         }
 
-        if ([string]$record.type -ne "event") { continue }
+        if ([string]$record.type -ne "event") { return }
         $name = [string]$record.name
         if ([string]::IsNullOrWhiteSpace($name)) { $name = "(sin nombre)" }
         if ($eventCounts.ContainsKey($name)) { $eventCounts[$name]++ } else { $eventCounts[$name] = 1 }
@@ -180,31 +234,6 @@ foreach ($file in $filesToRead) {
             }
         }
 
-        if ($name -eq "notification_center_metrics") {
-            if ($null -eq $notificationCenterMetrics -or $timestamp -ge $notificationCenterMetrics.Timestamp) {
-                $metricNames = @(
-                    "addCount", "addTotalMilliseconds", "addAllocatedBytes", "addMaximumMilliseconds", "addMaximumAllocatedBytes", "addDurationP95Milliseconds",
-                    "getActiveCount", "getActiveTotalMilliseconds", "getActiveAllocatedBytes", "getActiveMaximumMilliseconds", "getActiveMaximumAllocatedBytes", "getActiveDurationP95Milliseconds",
-                    "removeCount", "removeTotalMilliseconds", "removeAllocatedBytes", "removeMaximumMilliseconds", "removeMaximumAllocatedBytes", "removeDurationP95Milliseconds",
-                    "trimCalls", "trimmedItems"
-                )
-                $notificationCenterMetrics = [ordered]@{ Timestamp = $timestamp }
-                foreach ($metricName in $metricNames) { $notificationCenterMetrics[$metricName] = Get-SafeMetric $record.details $metricName }
-            }
-        }
-
-        if ($name -eq "notification_surface_metrics") {
-            if ($null -eq $notificationSurfaceMetrics -or $timestamp -ge $notificationSurfaceMetrics.Timestamp) {
-                $metricNames = @(
-                    "repaints", "iconDecodeAttempts", "totalIconDecodeDurationMilliseconds", "maximumIconDecodeDurationMilliseconds",
-                    "totalPaintDurationMilliseconds", "maximumPaintDurationMilliseconds", "p95PaintDurationMilliseconds",
-                    "iconBytesPresentedToDecoder", "iconBytesWritten"
-                )
-                $notificationSurfaceMetrics = [ordered]@{ Timestamp = $timestamp }
-                foreach ($metricName in $metricNames) { $notificationSurfaceMetrics[$metricName] = Get-SafeMetric $record.details $metricName }
-            }
-        }
-
         $isAnomaly = $name -in @("fatal_error", "explorer_recovery_blocked", "explorer_recovery_failed", "window_focus_attach_failed")
         if ($name -eq "window_focus_result" -and $null -ne $record.details.focused -and -not [bool]$record.details.focused) { $isAnomaly = $true }
         if ($name -eq "window_switcher_confirmation") {
@@ -227,17 +256,21 @@ for ($index = 1; $index -lt $samples.Count; $index++) {
 }
 
 $logErrorCount = 0
+$unattributedLogCount = 0
 if (Test-Path -LiteralPath $LogDirectory -PathType Container) {
-    $logPattern = '^(?<timestamp>\d{4}-\d{2}-\d{2}T[^\s]+) \[(?<level>WARN|ERROR|FATAL|CRITICAL)\] (?<message>.*)$'
     foreach ($logFile in @(Get-ChildItem -LiteralPath $LogDirectory -File -Filter "*.log")) {
-        foreach ($line in [IO.File]::ReadLines($logFile.FullName)) {
-            $match = [regex]::Match($line, $logPattern)
-            if (-not $match.Success) { continue }
-            $timestamp = ConvertTo-Timestamp $match.Groups["timestamp"].Value
-            if ($null -eq $timestamp -or $timestamp -lt $sessionBounds.First -or $timestamp -gt $sessionBounds.Last) { continue }
+        Read-LogEntries $logFile.FullName | ForEach-Object {
+            $entry = $_
+            if ($entry.Level -notin @("WARN", "ERROR", "FATAL", "CRITICAL")) { return }
+            $timestamp = ConvertTo-Timestamp $entry.Timestamp
+            if ($null -eq $timestamp -or $timestamp -lt $sessionBounds.First -or $timestamp -gt $sessionBounds.Last) { return }
+            $rawMessage = $entry.Message
+            $sessionMatch = [regex]::Match($rawMessage, '\s\[sessionId=(?<id>[^\]]+)\]$')
+            if (-not $sessionMatch.Success) { $unattributedLogCount++; return }
+            if ($sessionMatch.Groups["id"].Value -cne $SessionId) { return }
             $logErrorCount++
-            $message = if ($IncludeErrorMessages) { $match.Groups["message"].Value.Trim() } else { "" }
-            Add-Anomaly $anomalies $timestamp "log" $match.Groups["level"].Value $message
+            $message = if ($IncludeErrorMessages) { $rawMessage.Substring(0, $sessionMatch.Index).Trim() } else { "" }
+            Add-Anomaly $anomalies $timestamp "log" $entry.Level $message
         }
     }
 }
@@ -245,7 +278,7 @@ if (Test-Path -LiteralPath $LogDirectory -PathType Container) {
 Write-Output "TenchyShell — resumen de telemetría local"
 Write-Output "Sesión: $SessionId"
 Write-Output "Periodo: $($sessionBounds.First.ToString('O')) → $($sessionBounds.Last.ToString('O')) ($([Math]::Round(($sessionBounds.Last - $sessionBounds.First).TotalMinutes, 1)) min)"
-Write-Output "JSONL: $($filesToRead.Count) archivo(s); líneas inválidas ignoradas: $invalidJsonLines"
+Write-Output "JSONL: $($filesToRead.Count) archivo(s); líneas inválidas ignoradas: $invalidJsonLines; pendientes: $pendingLines"
 Write-Output ""
 Write-Output "Recursos"
 
@@ -284,35 +317,6 @@ if ($enumerationDurations.Count -gt 0) {
 }
 
 Write-Output ""
-Write-Output "Centro de notificaciones"
-if ($null -eq $notificationCenterMetrics) {
-    Write-Output "Sin métricas notification_center_metrics en esta sesión."
-} else {
-    foreach ($metricName in @("add", "getActive", "remove")) {
-        $prefix = $metricName
-        $label = switch ($metricName) { "add" { "Añadir" } "getActive" { "Consultar activas" } "remove" { "Eliminar" } }
-        Write-Output ("{0}: llamadas {1}; total {2} ms; asignados {3} bytes; máximo {4} ms / {5} bytes; P95 {6} ms" -f $label,
-            (Format-Number $notificationCenterMetrics[($prefix + "Count")] 0),
-            (Format-Number $notificationCenterMetrics[($prefix + "TotalMilliseconds")]),
-            (Format-Number $notificationCenterMetrics[($prefix + "AllocatedBytes")] 0),
-            (Format-Number $notificationCenterMetrics[($prefix + "MaximumMilliseconds")]),
-            (Format-Number $notificationCenterMetrics[($prefix + "MaximumAllocatedBytes")] 0),
-            (Format-Number $notificationCenterMetrics[($prefix + "DurationP95Milliseconds")]))
-    }
-    Write-Output ("Recorte: llamadas {0}; elementos descartados {1}" -f (Format-Number $notificationCenterMetrics.trimCalls 0), (Format-Number $notificationCenterMetrics.trimmedItems 0))
-}
-
-Write-Output ""
-Write-Output "Superficie de notificaciones"
-if ($null -eq $notificationSurfaceMetrics) {
-    Write-Output "Sin métricas notification_surface_metrics en esta sesión."
-} else {
-    foreach ($metricName in @("repaints", "iconDecodeAttempts", "totalIconDecodeDurationMilliseconds", "maximumIconDecodeDurationMilliseconds", "totalPaintDurationMilliseconds", "maximumPaintDurationMilliseconds", "p95PaintDurationMilliseconds", "iconBytesPresentedToDecoder", "iconBytesWritten")) {
-        Write-Output ("{0}: {1}" -f $metricName, (Format-Number $notificationSurfaceMetrics[$metricName] 2))
-    }
-}
-
-Write-Output ""
 Write-Output "Logger de archivos"
 if ($null -eq $fileLoggerMetrics) {
     Write-Output "Sin métricas file_logger_metrics en esta sesión."
@@ -331,6 +335,7 @@ if ($null -eq $fileLoggerMetrics) {
 Write-Output ""
 Write-Output "Anomalías"
 Write-Output "Errores WARN/ERROR/FATAL/CRITICAL en logs: $logErrorCount"
+Write-Output "Incidencias de log sin atribución: $unattributedLogCount"
 if ($anomalies.Count -eq 0) {
     Write-Output "No se detectaron anomalías de telemetría ni errores de logs en el periodo."
 } else {

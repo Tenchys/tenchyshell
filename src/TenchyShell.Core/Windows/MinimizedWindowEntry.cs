@@ -1,7 +1,13 @@
 namespace TenchyShell.Core.Windows;
 
 /// <summary>Representa una ventana minimizada que pertenece a un workspace.</summary>
-public sealed record MinimizedWindowEntry(IntPtr Handle, string Title, int Workspace);
+public sealed record MinimizedWindowEntry(IntPtr Handle, string Title, int Workspace, uint ProcessId = 0, uint ThreadId = 0)
+{
+    public bool MatchesIdentity(WorkspaceWindowSnapshot snapshot) =>
+        Handle == snapshot.Handle &&
+        (ProcessId == 0 || snapshot.ProcessId == ProcessId) &&
+        (ThreadId == 0 || snapshot.Metadata.ThreadId == ThreadId);
+}
 
 /// <summary>
 /// Estado navegable del menú de ventanas minimizadas.
