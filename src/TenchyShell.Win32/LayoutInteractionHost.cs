@@ -21,6 +21,7 @@ public sealed class LayoutInteractionHost : IDisposable
     private readonly ILogger logger;
     private readonly DesktopAreaPolicy desktopAreaPolicy;
     private readonly LiveBenchmarkRecorder? benchmarkRecorder;
+    private readonly Func<IntPtr, WindowRect, Task<WindowOperationResult>>? placeWindowAsync;
     private readonly LayoutDragStateMachine dragState = new();
     private readonly LayoutHookInputState inputState = new();
     private readonly LayoutOverlayWindow overlay;
@@ -45,7 +46,8 @@ public sealed class LayoutInteractionHost : IDisposable
         double zoneNumberSizePercent,
         ILogger logger,
         DesktopAreaPolicy? desktopAreaPolicy = null,
-        LiveBenchmarkRecorder? benchmarkRecorder = null)
+        LiveBenchmarkRecorder? benchmarkRecorder = null,
+        Func<IntPtr, WindowRect, Task<WindowOperationResult>>? placeWindowAsync = null)
     {
         this.messageLoop = messageLoop;
         this.windowService = windowService;
@@ -53,6 +55,7 @@ public sealed class LayoutInteractionHost : IDisposable
         this.logger = logger;
         this.desktopAreaPolicy = desktopAreaPolicy ?? new DesktopAreaPolicy();
         this.benchmarkRecorder = benchmarkRecorder;
+        this.placeWindowAsync = placeWindowAsync;
         overlay = new LayoutOverlayWindow(logger, zoneNumberSizePercent);
         mouseHookProcedure = OnMouseHook;
         keyboardHookProcedure = OnKeyboardHook;
@@ -109,7 +112,6 @@ public sealed class LayoutInteractionHost : IDisposable
         }
 
         dragState.Cancel();
-        messageLoop.Post(overlay.Hide);
         ReleaseHooks();
         if (benchmarkRecorder?.IsEnabled == true && hookMetrics is not null)
         {
@@ -284,15 +286,20 @@ public sealed class LayoutInteractionHost : IDisposable
 
         var workArea = currentWorkArea;
         var targetRect = LayoutZoneCalculator.ToWindowRect(zone, workArea);
-        messageLoop.Post(() =>
+        messageLoop.TryPost(() =>
         {
             overlay.Hide();
-            var result = windowService.PlaceWindow(targetWindow, targetRect);
-            if (!result.Succeeded)
-            {
-                logger.Error($"No se pudo colocar la ventana en la zona {zoneNumber} mediante arrastre: {result.Error}");
-            }
+            _ = PlaceWindowAsync(targetWindow, targetRect, zoneNumber);
         });
+    }
+
+    private async Task PlaceWindowAsync(IntPtr targetWindow, WindowRect targetRect, int zoneNumber)
+    {
+        var result = placeWindowAsync is null
+            ? await Task.Run(() => windowService.PlaceWindow(targetWindow, targetRect)).ConfigureAwait(false)
+            : await placeWindowAsync(targetWindow, targetRect).ConfigureAwait(false);
+        if (!result.Succeeded)
+            logger.Error($"No se pudo colocar la ventana en la zona {zoneNumber} mediante arrastre: {result.Error}");
     }
 
     private void CancelDrag()
@@ -328,7 +335,7 @@ public sealed class LayoutInteractionHost : IDisposable
         }
     }
 
-    private void PostOverlayHide() => messageLoop.Post(overlay.Hide);
+    private void PostOverlayHide() => messageLoop.TryPost(overlay.Hide);
 
     private static int? GetZoneAt(
         NativeMethods.Point point,

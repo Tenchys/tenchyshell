@@ -65,6 +65,15 @@ public interface ILocalApiStateProvider
 
     /// <summary>Informa qué tópicos tienen consumidores activos para evitar trabajo innecesario.</summary>
     void SetTopicInterest(string topic, bool interested) { }
+
+    /// <summary>Ordena una captura y una publicación en el hilo que posee el estado.</summary>
+    void ExecuteSerialized(Action action) => action();
+}
+
+/// <summary>El plazo venció cuando la operación ya se estaba ejecutando.</summary>
+public sealed class LocalApiOperationInProgressException : TimeoutException
+{
+    public LocalApiOperationInProgressException() : base("La operación ya había empezado cuando venció el plazo. Su resultado debe consultarse.") { }
 }
 
 public sealed record LocalApiResult(bool Succeeded, string? ErrorCode = null, string? ErrorMessage = null)

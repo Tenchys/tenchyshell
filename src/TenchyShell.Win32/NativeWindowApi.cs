@@ -71,7 +71,8 @@ internal sealed class NativeWindowApi : IWindowNativeApi
         return TryGetMonitorHandle(monitorHandle, out monitor);
     }
 
-    public bool SetWindowPosition(IntPtr windowHandle, WindowRect windowRect) => NativeMethods.SetWindowPos(
+    public bool SetWindowPosition(IntPtr windowHandle, WindowRect windowRect) =>
+        !IsWindowHung(windowHandle) && NativeMethods.SetWindowPos(
         windowHandle,
         IntPtr.Zero,
         windowRect.Left,
@@ -80,7 +81,16 @@ internal sealed class NativeWindowApi : IWindowNativeApi
         windowRect.Height,
         NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
 
-    public bool ShowWindow(IntPtr windowHandle, uint command) => NativeMethods.ShowWindow(windowHandle, command);
+    public bool ShowWindow(IntPtr windowHandle, uint command) =>
+        !IsWindowHung(windowHandle) && NativeMethods.ShowWindow(windowHandle, command);
+
+    public bool IsWindowVisible(IntPtr windowHandle) => NativeMethods.IsWindowVisible(windowHandle);
+
+    public bool IsWindowMaximized(IntPtr windowHandle) => NativeMethods.IsZoomed(windowHandle);
+
+    public bool IsWindowMinimized(IntPtr windowHandle) => NativeMethods.IsIconic(windowHandle);
+
+    public bool IsWindowHung(IntPtr windowHandle) => NativeMethods.IsHungAppWindow(windowHandle);
 
     public bool FocusWindow(IntPtr windowHandle) => NativeMethods.SetForegroundWindow(windowHandle);
 

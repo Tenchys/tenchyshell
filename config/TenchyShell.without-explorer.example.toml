@@ -12,10 +12,6 @@ max_storage_mb = 256
 # El benchmark externo captura stdout/stderr junto con el log persistente.
 console = true
 
-# Requiere instalar y autorizar el bridge MSIX opcional de notificaciones.
-[notifications]
-enabled = true
-
 # API local opcional para YASB. Usa un Named Pipe sólo del usuario actual.
 [api]
 enabled = true
@@ -31,13 +27,14 @@ type = "configuration"
 source = "hotkeys.recovery"
 
 [terminal]
-command = "wezterm-gui.exe"
-file_manager_arguments = "start --always-new-process --"
+command = "wt.exe"
+file_manager_arguments = "-w new new-tab"
 command_shell = "powershell.exe"
-command_arguments = "start --always-new-process -- {shell} -NoExit -Command"
+command_arguments = "-w new new-tab {shell} -NoExit -Command"
 
 [file_manager]
-command = "yazi.exe"
+command = "%ProgramFiles%/Arke/arke.exe"
+use_terminal = false
 
 [launcher]
 enabled = true
@@ -128,6 +125,7 @@ right = 1.0
 bottom = 1.0
 
 [hotkeys]
+override_conflicts = false
 # Win+Enter permanece reservado por Windows incluso sin Explorer.
 terminal = "Win+T"
 files = "Win+F"
@@ -180,3 +178,10 @@ zone_8 = "Ctrl+Win+8"
 zone_9 = "Ctrl+Win+9"
 # Modificadores usados durante el arrastre para mostrar el overlay.
 drag_modifier = "Ctrl+Win"
+
+[screenshots]
+# Capturas propias sin Explorer. La carpeta se crea al guardar.
+enabled = true
+region_hotkey = "Alt+S"
+full_hotkey = "Alt+Shift+S"
+directory = "%LOCALAPPDATA%/TenchyShell/Screenshots"

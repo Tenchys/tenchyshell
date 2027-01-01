@@ -1,8 +1,10 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TenchyShell.Core.LocalApi;
+using TenchyShell.Win32;
 
 namespace TenchyShell.Tui;
 
@@ -47,13 +49,19 @@ public sealed class LocalApiStateChangedEventArgs : EventArgs
 public sealed class NamedPipeLocalApiClient : ILocalApiClient
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private const int MaximumPendingRequests = 16;
+    private readonly string pipeName;
     private readonly SemaphoreSlim writeLock = new(1, 1);
-    private readonly Dictionary<string, TaskCompletionSource<LocalApiEnvelope>> pending = new(StringComparer.Ordinal);
+    private sealed record PendingRequest(TaskCompletionSource<LocalApiEnvelope> Completion, bool Subscribe);
+    private readonly Dictionary<string, PendingRequest> pending = new(StringComparer.Ordinal);
     private readonly object sync = new();
     private NamedPipeClientStream? pipe;
     private Task? readerTask;
     private CancellationTokenSource? connectionCancellation;
     private bool disposed;
+
+    public NamedPipeLocalApiClient(string? pipeName = null) =>
+        this.pipeName = pipeName ?? LocalApiDefaults.PipeName;
 
     public LocalApiClientState State { get; private set; } = LocalApiClientState.Unavailable;
     public LocalApiSnapshot? Snapshot { get; private set; }
@@ -69,14 +77,17 @@ public sealed class NamedPipeLocalApiClient : ILocalApiClient
         SetState(LocalApiClientState.Connecting, null);
         Error = null;
         connectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        pipe = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
         try
         {
             await pipe.ConnectAsync(LocalApiDefaults.OperationTimeoutMilliseconds, connectionCancellation.Token).ConfigureAwait(false);
+            if (!NamedPipeSessionSecurity.IsServerInCurrentSession(pipe))
+                throw new UnauthorizedAccessException("La API local pertenece a otra sesión o no pudo verificarse.");
             readerTask = ReadLoopAsync(pipe, connectionCancellation.Token);
             SetState(LocalApiClientState.Connected, null);
         }
-        catch (Exception exception) when (exception is IOException or TimeoutException or OperationCanceledException)
+        catch (Exception exception) when (exception is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException)
         {
             SetState(LocalApiClientState.Unavailable, exception is OperationCanceledException ? "Conexión cancelada." : exception.Message);
             await DisconnectAsync().ConfigureAwait(false);
@@ -113,12 +124,7 @@ public sealed class NamedPipeLocalApiClient : ILocalApiClient
         try
         {
             var response = await SendAsync(new LocalApiRequest(LocalApiDefaults.Version, Guid.NewGuid().ToString("N"), "subscribe", Topics: LocalApiCapabilityCatalog.Topics), cancellationToken).ConfigureAwait(false);
-            var snapshot = response.Result is JsonElement result
-                ? result.Deserialize<LocalApiSnapshot>(JsonOptions)
-                : null;
-            if (snapshot is null) throw new InvalidDataException("La suscripción no devolvió un snapshot válido.");
-            Snapshot = snapshot;
-            SnapshotReceived?.Invoke(this, new LocalApiSnapshotEventArgs(snapshot));
+            if (response.Ok != true) throw new InvalidDataException(response.Error?.Message ?? "La API rechazó la suscripción.");
         }
         catch (Exception exception) when (exception is IOException or TimeoutException or InvalidDataException or JsonException or OperationCanceledException)
         {
@@ -137,11 +143,7 @@ public sealed class NamedPipeLocalApiClient : ILocalApiClient
         readerTask = null;
         connectionCancellation?.Dispose();
         connectionCancellation = null;
-        lock (sync)
-        {
-            foreach (var request in pending.Values) request.TrySetException(new IOException("La conexión se cerró."));
-            pending.Clear();
-        }
+        FailPending();
         if (!disposed) SetState(LocalApiClientState.Unavailable, Error);
     }
 
@@ -164,29 +166,48 @@ public sealed class NamedPipeLocalApiClient : ILocalApiClient
     {
         var activePipe = pipe ?? throw new IOException("La API local no está conectada.");
         var source = new TaskCompletionSource<LocalApiEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (sync) pending[request.Id] = source;
-        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request, JsonOptions) + "\n");
-        await writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try { await activePipe.WriteAsync(bytes, cancellationToken).ConfigureAwait(false); await activePipe.FlushAsync(cancellationToken).ConfigureAwait(false); }
-        finally { writeLock.Release(); }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(LocalApiDefaults.OperationTimeoutMilliseconds);
-        try { return await source.Task.WaitAsync(timeout.Token).ConfigureAwait(false); }
-        finally { lock (sync) pending.Remove(request.Id); }
+        lock (sync)
+        {
+            if (pending.Count >= MaximumPendingRequests)
+                throw new IOException("Se alcanzó el límite de solicitudes de API pendientes.");
+            pending.Add(request.Id, new PendingRequest(source, request.Type == "subscribe"));
+        }
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request, JsonOptions) + "\n");
+            if (bytes.Length > LocalApiDefaults.MaxMessageBytes)
+                throw new NdjsonMessageTooLargeException();
+            await writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
+            {
+                await activePipe.WriteAsync(bytes, timeout.Token).ConfigureAwait(false);
+                await activePipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+            }
+            finally { writeLock.Release(); }
+            return await source.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (sync) pending.Remove(request.Id);
+            if (source.Task.IsFaulted) _ = source.Task.Exception;
+        }
     }
 
     private async Task ReadLoopAsync(NamedPipeClientStream activePipe, CancellationToken token)
     {
         try
         {
-            using var reader = new StreamReader(activePipe, new UTF8Encoding(false), false, 4096, true);
+            var reader = new BoundedNdjsonReader(activePipe, LocalApiDefaults.MaxMessageBytes);
             while (!token.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync(null, TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds), token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
                 if (line is null) break;
                 var envelope = JsonSerializer.Deserialize<LocalApiEnvelope>(line, JsonOptions);
                 if (envelope is null) continue;
-                if (envelope.Type.Equals("event", StringComparison.OrdinalIgnoreCase) && envelope.Data is JsonElement data)
+                if (string.Equals(envelope.Type, "event", StringComparison.OrdinalIgnoreCase) && envelope.Data is JsonElement data)
                 {
                     var snapshot = data.Deserialize<LocalApiSnapshot>(JsonOptions);
                     if (snapshot is not null)
@@ -197,13 +218,39 @@ public sealed class NamedPipeLocalApiClient : ILocalApiClient
                 }
                 else if (envelope.Id is not null)
                 {
-                    lock (sync) if (pending.TryGetValue(envelope.Id, out var request)) request.TrySetResult(envelope);
+                    PendingRequest? request;
+                    lock (sync) pending.TryGetValue(envelope.Id, out request);
+                    if (request is null || token.IsCancellationRequested) continue;
+                    if (request.Subscribe && envelope.Ok == true)
+                    {
+                        var snapshot = envelope.Result is JsonElement result
+                            ? result.Deserialize<LocalApiSnapshot>(JsonOptions) : null;
+                        if (snapshot is null)
+                        {
+                            request.Completion.TrySetException(new InvalidDataException("La suscripción no devolvió un snapshot válido."));
+                            continue;
+                        }
+                        // Aplicar en el lector conserva el orden respecto al siguiente evento.
+                        Snapshot = snapshot;
+                        SnapshotReceived?.Invoke(this, new LocalApiSnapshotEventArgs(snapshot));
+                    }
+                    request.Completion.TrySetResult(envelope);
                 }
             }
             if (!token.IsCancellationRequested) SetState(LocalApiClientState.Unavailable, "El servidor cerró la conexión.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception exception) { SetFaulted(exception.Message); }
+        finally { FailPending(); }
+    }
+
+    private void FailPending()
+    {
+        lock (sync)
+        {
+            foreach (var request in pending.Values) request.Completion.TrySetException(new IOException("La conexión se cerró."));
+            pending.Clear();
+        }
     }
 
     private void SetFaulted(string error) => SetState(LocalApiClientState.Faulted, error);

@@ -461,7 +461,7 @@ public sealed class StatusPanelWindow : IDisposable
                             case NativeMethods.VK_DOWN: dockNavigation.MoveItem(1); break;
                             case NativeMethods.VK_SPACE: dockNavigation.ToggleExpanded(); break;
                             case NativeMethods.VK_RETURN:
-                                if (dockNavigation.SelectedItem is { } selected) DockItemRequested?.Invoke(selected.Action);
+                                if (!IsKeyRepeat(lParam) && dockNavigation.SelectedItem is { } selected) DockItemRequested?.Invoke(selected.Action);
                                 break;
                             default: return NativeMethods.DefWindowProc(hWnd, message, wParam, lParam);
                         }
@@ -585,11 +585,15 @@ public sealed class StatusPanelWindow : IDisposable
         }
     }
 
+    internal static bool IsKeyRepeat(IntPtr lParam) => (lParam.ToInt64() & (1L << 30)) != 0;
+
     public void SetSessionConfirmation(SessionConfirmationStatus status, SessionAction? action)
     {
         sessionConfirmationText = status == SessionConfirmationStatus.AwaitingConfirmation && action is { } pending
-            ? $"Confirma {pending}: repite la acción"
-            : status == SessionConfirmationStatus.Executing ? "Ejecutando acción de sesión..." : null;
+            ? $"Confirma {(pending == SessionAction.ExitShell ? "cerrar TenchyShell" : pending.ToString())}: repite la acción"
+            : status == SessionConfirmationStatus.Executing ? "Ejecutando acción de sesión..."
+            : status == SessionConfirmationStatus.Failed && action == SessionAction.ExitShell
+                ? "No se pudo cerrar TenchyShell. Revisa los logs." : null;
         Invalidate();
     }
 

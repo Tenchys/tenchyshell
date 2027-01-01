@@ -5,30 +5,33 @@ using System.Collections.Concurrent;
 using TenchyShell.App;
 using TenchyShell.Core.LocalApi;
 using TenchyShell.Core.Logging;
+using TenchyShell.Tui;
 using Xunit;
+using LocalApiStateChangedEventArgs = TenchyShell.Core.LocalApi.LocalApiStateChangedEventArgs;
 
 namespace TenchyShell.App.Tests;
 
 [Collection("LocalApiServer")]
 public sealed class LocalApiServerTests
 {
+    private readonly string pipeName = $"{LocalApiDefaults.PipeName}.test.{Guid.NewGuid():N}";
     [Fact]
     public async Task FifthClientReceivesConnectionLimitResponse()
     {
         var state = new TestStateProvider();
-        using var server = new LocalApiServer(state, new TestLogger());
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
         server.Start();
         var clients = new List<NamedPipeClientStream>();
         try
         {
             for (var index = 0; index < LocalApiDefaults.MaxConnections; index++)
             {
-                var client = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 await client.ConnectAsync(5000);
                 clients.Add(client);
             }
 
-            using var rejected = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var rejected = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await rejected.ConnectAsync(5000);
             using var reader = new StreamReader(rejected, new UTF8Encoding(false), leaveOpen: true);
             var response = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -45,10 +48,10 @@ public sealed class LocalApiServerTests
     public async Task DisconnectedSubscribedClientDoesNotBreakSubsequentPublicationOrShutdown()
     {
         var state = new TestStateProvider();
-        using var server = new LocalApiServer(state, new TestLogger());
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
         server.Start();
 
-        using (var client = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+        using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
         {
             await client.ConnectAsync(5000);
             await using var writer = new StreamWriter(client, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
@@ -70,7 +73,7 @@ public sealed class LocalApiServerTests
         {
             if (Volatile.Read(ref failWrites)) throw new IOException("simulated client disconnect");
             return stream.WriteAsync(bytes).AsTask();
-        });
+        }, pipeName: pipeName);
         server.Start();
 
         var subscribed = await ConnectAndSubscribeAsync("windows", "disconnect-during-publication");
@@ -89,7 +92,7 @@ public sealed class LocalApiServerTests
         {
             for (var index = 0; index < LocalApiDefaults.MaxConnections; index++)
             {
-                var client = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 await client.ConnectAsync(5000);
                 accepted.Add(client);
             }
@@ -109,7 +112,7 @@ public sealed class LocalApiServerTests
     public void StateChangeWithoutInterestedSubscribersDoesNotBuildSnapshot()
     {
         var state = new TestStateProvider();
-        using var server = new LocalApiServer(state, new TestLogger());
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
         server.Start();
 
         state.Publish("windows");
@@ -121,7 +124,7 @@ public sealed class LocalApiServerTests
     public async Task InterestedClientsShareOneSnapshotAndTopicFilter()
     {
         var state = new TestStateProvider();
-        using var server = new LocalApiServer(state, new TestLogger());
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
         server.Start();
         await using var windowsOne = await ConnectAndSubscribeAsync("windows", "windows-one");
         await using var windowsTwo = await ConnectAndSubscribeAsync("windows", "windows-two");
@@ -140,14 +143,184 @@ public sealed class LocalApiServerTests
         Assert.False(ReferenceEquals(unexpected, await Task.WhenAny(unexpected, Task.Delay(250))));
     }
 
-    private static async Task<TestClient> ConnectAndSubscribeAsync(string topic, string id)
+    [Fact]
+    public async Task PendingSubscriptionDoesNotBlockPublicationOnStateThread()
     {
-        var pipe = new NamedPipeClientStream(".", LocalApiDefaults.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        var state = new SerializedStateProvider();
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
+        server.Start();
+
+        var firstConnection = ConnectAndSubscribeAsync("windows", "first");
+        state.RunOnStateThread(await state.NextActionAsync());
+        await using var first = await firstConnection;
+
+        var secondConnection = ConnectAndSubscribeAsync("windows", "second");
+        var pendingSubscription = await state.NextActionAsync();
+        try
+        {
+            await Task.Run(() => state.RunOnStateThread(state.Publish)).WaitAsync(TimeSpan.FromSeconds(2));
+            var update = await first.Reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Contains("\"type\":\"event\"", update);
+        }
+        finally { state.RunOnStateThread(pendingSubscription); }
+        await using var second = await secondConnection;
+    }
+
+    [Fact]
+    public async Task IdleSubscriptionRemainsConnectedBeyondRequestTimeout()
+    {
+        var state = new TestStateProvider();
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
+        server.Start();
+        await using var client = await ConnectAndSubscribeAsync("windows", "idle");
+
+        await Task.Delay(LocalApiDefaults.OperationTimeoutMilliseconds + 250);
+        state.Publish("windows");
+        var update = await client.Reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("\"type\":\"event\"", update);
+    }
+
+    [Fact]
+    public async Task InvalidSubscriptionsDoNotReplaceValidTopics()
+    {
+        var state = new TestStateProvider();
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
+        server.Start();
+        await using var client = await ConnectAndSubscribeAsync("WINDOWS", "valid");
+        foreach (var topics in new[] { "null", "[]", "[\" \"]", "[\"unknown\"]", "[\"workspace\",\"unknown\"]" })
+        {
+            await client.Writer.WriteLineAsync($"{{\"version\":1,\"id\":\"invalid\",\"type\":\"subscribe\",\"topics\":{topics}}}");
+            Assert.Contains("invalid_request", await client.Reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        state.Publish("windows");
+        Assert.Contains("\"topic\":\"windows\"", await client.Reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task RejectedInitialSubscriptionStillExpiresWhenIdle()
+    {
+        using var server = new LocalApiServer(new TestStateProvider(), new TestLogger(), pipeName: pipeName);
+        server.Start();
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(5000);
+        using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+        await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        await writer.WriteLineAsync("{\"version\":1,\"id\":\"invalid\",\"type\":\"subscribe\",\"topics\":[]}");
+        Assert.Contains("invalid_request", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("\"timeout\"", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds + 5000)));
+        Assert.Null(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds + 5000)));
+    }
+
+    [Fact]
+    public async Task SubscriptionSnapshotPrecedesFollowingUpdate()
+    {
+        using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serving = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync();
+            using var reader = new StreamReader(server, new UTF8Encoding(false), leaveOpen: true);
+            var request = System.Text.Json.JsonDocument.Parse((await reader.ReadLineAsync())!);
+            var id = request.RootElement.GetProperty("id").GetString();
+            var first = $"{{\"version\":1,\"type\":\"response\",\"id\":\"{id}\",\"ok\":true,\"result\":{{\"activeWorkspace\":1,\"workspaces\":[],\"windows\":[],\"applications\":[]}}}}";
+            var next = "{\"version\":1,\"type\":\"event\",\"topic\":\"workspace\",\"data\":{\"activeWorkspace\":2,\"workspaces\":[],\"windows\":[],\"applications\":[]}}";
+            await server.WriteAsync(Encoding.UTF8.GetBytes(first + "\n" + next + "\n"));
+            await server.FlushAsync();
+        });
+        await using var client = new NamedPipeLocalApiClient(pipeName);
+        var received = new List<int>();
+        var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SnapshotReceived += (_, args) => received.Add(args.Snapshot.ActiveWorkspace);
+        client.UpdateReceived += (_, args) => { received.Add(args.Snapshot.ActiveWorkspace); updated.TrySetResult(); };
+        await client.ConnectAsync();
+        await client.SubscribeAsync();
+        await updated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await serving;
+        Assert.Equal(new[] { 1, 2 }, received);
+        Assert.Equal(2, client.Snapshot?.ActiveWorkspace);
+    }
+
+    [Fact]
+    public async Task OverlongUnterminatedMessageIsRejected()
+    {
+        using var server = new LocalApiServer(new TestStateProvider(), new TestLogger(), pipeName: pipeName);
+        server.Start();
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(5000);
+        using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.WriteAsync(new byte[LocalApiDefaults.MaxMessageBytes + 1], deadline.Token);
+        var response = await reader.ReadLineAsync(deadline.Token);
+        Assert.Contains("message_too_large", response);
+    }
+
+    [Fact]
+    public async Task OversizedResponseIsObservableAndConnectionCanContinue()
+    {
+        var state = new TestStateProvider
+        {
+            Applications = [new LocalApiApplication(new string('A', LocalApiDefaults.MaxMessageBytes), "Executable", null)]
+        };
+        using var server = new LocalApiServer(state, new TestLogger(), pipeName: pipeName);
+        server.Start();
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(5000);
+        using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+        await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        await writer.WriteLineAsync("""{"version":1,"id":"large","type":"request","method":"applications.get"}""");
+        var response = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("\"id\":\"large\"", response);
+        Assert.Contains("message_too_large", response);
+
+        await writer.WriteLineAsync("""{"version":1,"id":"small","type":"request","method":"workspace.active.get"}""");
+        Assert.Contains("\"ok\":true", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task TuiClientUsesSameSessionEndpointAndClearsCancelledPendingRequests()
+    {
+        using var server = new LocalApiServer(new TestStateProvider(), new TestLogger(), pipeName: pipeName);
+        server.Start();
+        await using var client = new NamedPipeLocalApiClient(pipeName);
+        await client.ConnectAsync();
+        Assert.Equal(LocalApiClientState.Connected, client.State);
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        for (var index = 0; index < 20; index++)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.SubscribeAsync(cancelled.Token));
+
+        await client.SubscribeAsync();
+        Assert.NotNull(client.Snapshot);
+    }
+
+    [Fact]
+    public async Task UnresponsiveWriterTimesOutAndReleasesClient()
+    {
+        var state = new TestStateProvider();
+        var logger = new TestLogger();
+        var blockWrites = false;
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = new LocalApiServer(state, logger, writeClientMessage: (stream, bytes) =>
+            Volatile.Read(ref blockWrites) ? blocked.Task : stream.WriteAsync(bytes).AsTask(), pipeName: pipeName);
+        server.Start();
+        await using var client = await ConnectAndSubscribeAsync("windows", "blocked");
+        Volatile.Write(ref blockWrites, true);
+        state.Publish("windows");
+        var error = await logger.WaitForErrorAsync("API local: falló ", TimeSpan.FromSeconds(8), () => { });
+        Assert.Contains("WriteAsync", error);
+        Assert.Null(await client.Reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        blocked.TrySetResult();
+    }
+
+    private async Task<TestClient> ConnectAndSubscribeAsync(string topic, string id)
+    {
+        var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(5000);
         var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
         await writer.WriteLineAsync($"{{\"version\":1,\"id\":\"{id}\",\"type\":\"subscribe\",\"topics\":[\"{topic}\"]}}");
-        Assert.NotNull(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("\"ok\":true", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
         return new TestClient(pipe, writer, reader);
     }
 
@@ -160,7 +333,9 @@ public sealed class LocalApiServerTests
         public ValueTask DisposeAsync()
         {
             Reader.Dispose();
-            try { Writer.Dispose(); } catch (ObjectDisposedException) { }
+            try { Writer.Dispose(); }
+            catch (ObjectDisposedException) { }
+            catch (IOException) { }
             Pipe.Dispose();
             return ValueTask.CompletedTask;
         }
@@ -169,13 +344,14 @@ public sealed class LocalApiServerTests
     private sealed class TestStateProvider : ILocalApiStateProvider
     {
         private int snapshotCalls;
+        public IReadOnlyList<LocalApiApplication> Applications { get; init; } = Array.Empty<LocalApiApplication>();
         public event EventHandler<LocalApiStateChangedEventArgs>? StateChanged;
 
         public int SnapshotCalls => Volatile.Read(ref snapshotCalls);
         public LocalApiSnapshot GetSnapshot()
         {
             Interlocked.Increment(ref snapshotCalls);
-            return new(1, Array.Empty<LocalApiWorkspace>(), Array.Empty<LocalApiWindow>(), Array.Empty<LocalApiApplication>());
+            return new(1, Array.Empty<LocalApiWorkspace>(), Array.Empty<LocalApiWindow>(), Applications);
         }
 
         public LocalApiResult SwitchWorkspace(int workspace) => LocalApiResult.Success();
@@ -184,6 +360,52 @@ public sealed class LocalApiServerTests
 
         public void Publish(string topic) => StateChanged?.Invoke(this, new LocalApiStateChangedEventArgs(topic));
         public void ResetSnapshotCalls() => Interlocked.Exchange(ref snapshotCalls, 0);
+    }
+
+    private sealed class SerializedStateProvider : ILocalApiStateProvider
+    {
+        private readonly ConcurrentQueue<Action> queue = new();
+        private readonly SemaphoreSlim queued = new(0);
+        private int ownerThread;
+        public event EventHandler<LocalApiStateChangedEventArgs>? StateChanged;
+
+        public void ExecuteSerialized(Action action)
+        {
+            if (Environment.CurrentManagedThreadId == Volatile.Read(ref ownerThread))
+            {
+                action();
+                return;
+            }
+            LocalApiDispatch.Run(callback =>
+            {
+                queue.Enqueue(callback);
+                queued.Release();
+                return true;
+            }, () => { action(); return 0; }, TimeSpan.FromSeconds(5));
+        }
+
+        public LocalApiSnapshot GetSnapshot()
+        {
+            LocalApiSnapshot? snapshot = null;
+            ExecuteSerialized(() => snapshot = new(1, [], [], []));
+            return snapshot!;
+        }
+
+        public async Task<Action> NextActionAsync()
+        {
+            Assert.True(await queued.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(queue.TryDequeue(out var action));
+            return action!;
+        }
+        public void RunOnStateThread(Action action)
+        {
+            Volatile.Write(ref ownerThread, Environment.CurrentManagedThreadId);
+            try { action(); }
+            finally { Volatile.Write(ref ownerThread, 0); }
+        }
+        public void Publish() => StateChanged?.Invoke(this, new LocalApiStateChangedEventArgs("windows"));
+        public LocalApiResult SwitchWorkspace(int workspace) => LocalApiResult.Success();
+        public LocalApiResult MoveActiveWindow(int workspace) => LocalApiResult.Success();
     }
 
     private sealed class TestLogger : ILogger

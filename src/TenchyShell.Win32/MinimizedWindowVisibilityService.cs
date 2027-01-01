@@ -16,25 +16,40 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
     private readonly IWorkspaceWindowSource workspaceSource;
     private readonly IWorkspaceWindowService windowService;
     private readonly ILogger logger;
+    private readonly bool restoreOnDispose;
     private readonly NativeMethods.WinEventProc eventProcedure;
-    private readonly HashSet<IntPtr> managedHiddenWindows = new();
+    private readonly Dictionary<IntPtr, CoreWorkspaceWindowSnapshot> managedHiddenWindows = new();
+    private readonly object hiddenWindowsGate = new();
     private IntPtr eventHook;
     private bool isDisposed;
+    private int synchronizationPending;
 
     public MinimizedWindowVisibilityService(
         MessageLoopHost messageLoop,
         IWorkspaceWindowSource workspaceSource,
         IWorkspaceWindowService windowService,
-        ILogger logger)
+        ILogger logger,
+        bool restoreOnDispose = true)
     {
         this.messageLoop = messageLoop;
         this.workspaceSource = workspaceSource;
         this.windowService = windowService;
         this.logger = logger;
+        this.restoreOnDispose = restoreOnDispose;
         eventProcedure = OnWinEvent;
+        workspaceSource.TransitionCompleted += OnTransitionCompleted;
     }
 
-    public bool IsManagedHidden(IntPtr windowHandle) => managedHiddenWindows.Contains(windowHandle);
+    public bool IsManagedHidden(IntPtr windowHandle)
+    {
+        lock (hiddenWindowsGate)
+        {
+            if (!managedHiddenWindows.TryGetValue(windowHandle, out var snapshot)) return false;
+            if (windowService.RevalidateWindowIdentity(snapshot)) return true;
+            managedHiddenWindows.Remove(windowHandle);
+            return false;
+        }
+    }
 
     public void Start()
     {
@@ -62,14 +77,29 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
     public void Synchronize()
     {
         if (isDisposed) return;
+        if (workspaceSource.IsTransitionPending)
+        {
+            Interlocked.Exchange(ref synchronizationPending, 1);
+            return;
+        }
+
+        _ = workspaceSource.RunFocusOperationAsync(() =>
+        {
+            SynchronizeCore();
+            return WorkspaceFocusResult.Success();
+        });
+    }
+
+    private void SynchronizeCore()
+    {
+        if (isDisposed) return;
 
         var operation = workspaceSource.CaptureCurrentWorkspaceSnapshot("minimized_sync");
-        foreach (var windowHandle in managedHiddenWindows.ToArray())
+        IntPtr[] hiddenHandles;
+        lock (hiddenWindowsGate) hiddenHandles = managedHiddenWindows.Keys.ToArray();
+        foreach (var windowHandle in hiddenHandles)
         {
-            if (!windowService.WindowExists(windowHandle))
-            {
-                managedHiddenWindows.Remove(windowHandle);
-            }
+            IsManagedHidden(windowHandle);
         }
 
         foreach (var snapshot in operation.CurrentWindows)
@@ -78,11 +108,31 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
         }
     }
 
-    public void Forget(IntPtr windowHandle) => managedHiddenWindows.Remove(windowHandle);
+    public void Forget(IntPtr windowHandle)
+    {
+        lock (hiddenWindowsGate) managedHiddenWindows.Remove(windowHandle);
+    }
+
+    public bool RestoreHiddenForShutdown()
+    {
+        CoreWorkspaceWindowSnapshot[] snapshots;
+        lock (hiddenWindowsGate) snapshots = managedHiddenWindows.Values.ToArray();
+        foreach (var snapshot in snapshots)
+        {
+            if (!windowService.RevalidateWindowIdentity(snapshot) ||
+                !windowService.IsVisibilityOwned(snapshot) ||
+                windowService.TrySetVisible(snapshot, visible: true))
+            {
+                lock (hiddenWindowsGate) managedHiddenWindows.Remove(snapshot.Handle);
+            }
+        }
+        lock (hiddenWindowsGate) return managedHiddenWindows.Count == 0;
+    }
 
     public void Dispose()
     {
         if (isDisposed) return;
+        workspaceSource.TransitionCompleted -= OnTransitionCompleted;
 
         if (eventHook != IntPtr.Zero)
         {
@@ -94,15 +144,12 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
             eventHook = IntPtr.Zero;
         }
 
-        foreach (var windowHandle in managedHiddenWindows.ToArray())
+        if (restoreOnDispose) RestoreHiddenForShutdown();
+        lock (hiddenWindowsGate)
         {
-            if (NativeMethods.IsWindow(windowHandle))
-            {
-                windowService.SetVisible(windowHandle, visible: true);
-            }
+            if (managedHiddenWindows.Count > 0)
+                logger.Error("Quedan ventanas minimizadas pendientes de restauración al cerrar.");
         }
-
-        managedHiddenWindows.Clear();
         isDisposed = true;
         GC.SuppressFinalize(this);
     }
@@ -129,11 +176,25 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
     private void SynchronizeWindow(IntPtr windowHandle)
     {
         if (isDisposed) return;
+        if (workspaceSource.IsTransitionPending)
+        {
+            Interlocked.Exchange(ref synchronizationPending, 1);
+            return;
+        }
+        _ = workspaceSource.RunFocusOperationAsync(() =>
+        {
+            var operation = workspaceSource.CaptureCurrentWorkspaceSnapshot("minimized_event");
+            var snapshot = operation.CurrentWindows.FirstOrDefault(item => item.Handle == windowHandle);
+            if (snapshot.Handle != IntPtr.Zero) SynchronizeWindow(snapshot, operation);
+            return WorkspaceFocusResult.Success();
+        });
+    }
 
-        var operation = workspaceSource.CaptureCurrentWorkspaceSnapshot("minimized_event");
-        var snapshot = operation.CurrentWindows.FirstOrDefault(item => item.Handle == windowHandle);
-        if (snapshot.Handle == IntPtr.Zero) return;
-        SynchronizeWindow(snapshot, operation);
+    private void OnTransitionCompleted(object? sender, EventArgs args)
+    {
+        if (Interlocked.Exchange(ref synchronizationPending, 0) == 0 || isDisposed) return;
+        if (!messageLoop.TryPost(Synchronize))
+            logger.Error("No se pudo reanudar la sincronización de ventanas minimizadas.");
     }
 
     private void SynchronizeWindow(CoreWorkspaceWindowSnapshot snapshot, WorkspaceOperationSnapshot operation)
@@ -142,18 +203,31 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
 
         if (!snapshot.Exists)
         {
-            managedHiddenWindows.Remove(snapshot.Handle);
+            lock (hiddenWindowsGate) managedHiddenWindows.Remove(snapshot.Handle);
+            return;
+        }
+
+        CoreWorkspaceWindowSnapshot hidden;
+        bool wasManagedHidden;
+        lock (hiddenWindowsGate) wasManagedHidden = managedHiddenWindows.TryGetValue(snapshot.Handle, out hidden);
+        if (wasManagedHidden && !hidden.HasSameIdentity(snapshot))
+        {
+            lock (hiddenWindowsGate) managedHiddenWindows.Remove(snapshot.Handle);
+            wasManagedHidden = false;
+        }
+        if (wasManagedHidden && (snapshot.IsVisible || !windowService.IsVisibilityOwned(hidden)))
+        {
+            lock (hiddenWindowsGate) managedHiddenWindows.Remove(snapshot.Handle);
             return;
         }
 
         if (snapshot.IsMinimized)
         {
-            if (!managedHiddenWindows.Contains(snapshot.Handle) && snapshot.IsVisible && snapshot.IsOperable)
+            if (!wasManagedHidden && snapshot.IsVisible && snapshot.IsOperable)
             {
-                if (windowService.RevalidateWindow(snapshot))
+                if (windowService.TrySetVisible(snapshot, visible: false))
                 {
-                    windowService.SetVisible(snapshot.Handle, visible: false);
-                    managedHiddenWindows.Add(snapshot.Handle);
+                    lock (hiddenWindowsGate) managedHiddenWindows[snapshot.Handle] = snapshot;
                 }
                 else
                 {
@@ -164,11 +238,11 @@ public sealed class MinimizedWindowVisibilityService : IMinimizedWindowVisibilit
             return;
         }
 
-        if (managedHiddenWindows.Remove(snapshot.Handle))
+        if (wasManagedHidden)
         {
-            if (windowService.RevalidateWindow(snapshot))
+            if (windowService.TrySetVisible(hidden, visible: true))
             {
-                windowService.SetVisible(snapshot.Handle, visible: true);
+                lock (hiddenWindowsGate) managedHiddenWindows.Remove(snapshot.Handle);
             }
             else
             {

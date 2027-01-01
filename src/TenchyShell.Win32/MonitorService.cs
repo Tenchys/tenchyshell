@@ -8,6 +8,7 @@ public sealed class MonitorService
     public IReadOnlyList<WindowMonitor> GetAll()
     {
         var monitors = new List<WindowMonitor>();
+        var incomplete = false;
         NativeMethods.MonitorEnumProc callback = (
             IntPtr monitorHandle,
             IntPtr deviceContext,
@@ -18,11 +19,12 @@ public sealed class MonitorService
             {
                 monitors.Add(monitor);
             }
+            else incomplete = true;
 
             return true;
         };
 
-        if (!NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero))
+        if (!NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero) || incomplete)
         {
             return Array.Empty<WindowMonitor>();
         }

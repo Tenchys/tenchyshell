@@ -5,14 +5,15 @@ public enum StartupModule
 {
     MigrationAndConfiguration = 1,
     CoreServices = 2,
-    WorkspacesAndWindowTracking = 3,
-    DockAndStatusPanel = 4,
-    LayoutWindowSelectorAndHooks = 5,
-    TrayNetworkWallpaperAndLanguage = 6,
-    LocalApiAndWatchers = 7,
-    Hotkeys = 8,
-    BenchmarkNotificationsAndTui = 9,
-    FinalSessionPreparation = 10
+    ExplorerTransition = 3,
+    WorkspacesAndWindowTracking = 4,
+    DockAndStatusPanel = 5,
+    LayoutWindowSelectorAndHooks = 6,
+    TrayNetworkWallpaperAndLanguage = 7,
+    LocalApiAndWatchers = 8,
+    Hotkeys = 9,
+    BenchmarkAndTui = 10,
+    FinalSessionPreparation = 11
 }
 
 public enum StartupProgressStatus
@@ -50,6 +51,8 @@ public interface IStartupProgressReporter
     event Action<StartupProgressSnapshot>? Changed;
 
     void ReportStarted(StartupModule module, string message);
+
+    void ReportProgress(StartupModule module, string message);
 
     void ReportCompleted(StartupModule module);
 
@@ -111,6 +114,19 @@ public sealed class StartupProgressState : IStartupProgressReporter
                 isReady ? StartupProgressStatus.Ready : StartupProgressStatus.NotStarted,
                 null,
                 isReady ? "Sesión preparada" : snapshot.Message);
+        });
+    }
+
+    public void ReportProgress(StartupModule module, string message)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        Update(() =>
+        {
+            EnsureOpen();
+            if (snapshot.Status != StartupProgressStatus.InProgress || snapshot.CurrentModule != module)
+                throw new InvalidOperationException($"La fase {module} no está en curso.");
+
+            snapshot = CreateSnapshot(StartupProgressStatus.InProgress, module, message);
         });
     }
 

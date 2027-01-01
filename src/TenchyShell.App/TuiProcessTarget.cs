@@ -46,7 +46,7 @@ public static class TuiTerminalCommandBuilder
         var result = new List<string>();
         if (string.Equals(terminalName, "wt", StringComparison.OrdinalIgnoreCase))
         {
-            result.AddRange(new[] { "-w", "0", "new-tab", "--" });
+            result.AddRange(new[] { "-w", "new", "new-tab" });
         }
         else
         {

@@ -1,6 +1,5 @@
 using TenchyShell.Core.Applications;
 using TenchyShell.Core.Logging;
-using TenchyShell.Core.Notifications;
 using TenchyShell.Core.Processes;
 using Xunit;
 
@@ -8,26 +7,6 @@ namespace TenchyShell.Core.Tests;
 
 public sealed class ProcessApplicationLauncherTests
 {
-    [Fact]
-    public void NotificationCenterAddsCriticalCardsWithoutAnExternalBridge()
-    {
-        var center = new NotificationCenter();
-        NotificationCenterChangedEventArgs? change = null;
-        center.Changed += (_, args) => change = args;
-
-        center.Add(new ShellNotification(
-            "packaged-activation-1",
-            "TenchyShell.PackagedActivation",
-            "TenchyShell",
-            "No se pudo abrir Calculadora",
-            "Windows devolvió 0x80004005.",
-            DateTimeOffset.UtcNow));
-
-        Assert.Single(center.GetActive());
-        Assert.NotNull(change);
-        Assert.True(change!.ShowPopup);
-    }
-
     [Fact]
     public void LaunchRaisesActivationFailureOnlyForFailedPackagedApplication()
     {
@@ -74,6 +53,25 @@ public sealed class ProcessApplicationLauncherTests
 
         Assert.False(result.Succeeded);
         Assert.False(wasRaised);
+    }
+
+    [Fact]
+    public void InvalidShellApplicationNeverFallsBackToLaunchingTheVirtualPath()
+    {
+        var launcher = new ProcessApplicationLauncher(
+            new FakeProcessLauncher(ProcessLaunchResult.Success(8)),
+            new FakePackagedApplicationActivator(PackagedApplicationActivationResult.Success(
+                9, 0, PackagedActivationDiagnosticStage.ActivateApplication, "No debería usarse.")),
+            new NullLogger());
+        PackagedApplicationActivationFailedEventArgs? failure = null;
+        launcher.PackagedApplicationActivationFailed += (_, args) => failure = args;
+
+        var result = launcher.Launch(new ApplicationEntry(
+            "Escritorio", ApplicationActivationKind.ShellApplication, "shell:AppsFolder\\Desktop.Id", "Desktop.Id"));
+
+        Assert.False(result.Succeeded);
+        Assert.NotNull(failure);
+        Assert.Equal(PackagedActivationDiagnosticStage.InputValidation, failure!.Result.Stage);
     }
 
     private static ApplicationEntry CreatePackagedApplication() => new(

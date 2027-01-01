@@ -26,5 +26,13 @@ public interface IWindowNativeApi
 
     bool ShowWindow(IntPtr windowHandle, uint command);
 
+    bool IsWindowVisible(IntPtr windowHandle);
+
+    bool IsWindowMaximized(IntPtr windowHandle);
+
+    bool IsWindowMinimized(IntPtr windowHandle);
+
+    bool IsWindowHung(IntPtr windowHandle);
+
     bool FocusWindow(IntPtr windowHandle);
 }

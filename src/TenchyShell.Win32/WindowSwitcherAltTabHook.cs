@@ -13,7 +13,8 @@ public sealed class WindowSwitcherAltTabHook : IDisposable
     private readonly NativeMethods.LowLevelHookProc procedure;
     private readonly IntPtr moduleHandle;
     private IntPtr hookHandle;
-    private bool switching;
+    private readonly AltTabKeySequence sequence = new();
+    private int dispatchGeneration;
     private bool disposed;
 
     public WindowSwitcherAltTabHook(MessageLoopHost messageLoop, WindowSwitcherWindow switcher, ILogger logger)
@@ -28,6 +29,9 @@ public sealed class WindowSwitcherAltTabHook : IDisposable
     public void Start()
     {
         if (disposed || hookHandle != IntPtr.Zero) return;
+        sequence.SetAltState(
+            (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LMENU) & 0x8000) != 0,
+            (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RMENU) & 0x8000) != 0);
         hookHandle = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, procedure, moduleHandle, 0);
         if (hookHandle == IntPtr.Zero)
         {
@@ -61,49 +65,117 @@ public sealed class WindowSwitcherAltTabHook : IDisposable
             var down = message is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN;
             var up = message is NativeMethods.WM_KEYUP or NativeMethods.WM_SYSKEYUP;
 
-            if (down && data.VirtualKeyCode == NativeMethods.VK_TAB && KeyboardState.IsAltPressed)
-            {
-                switching = true;
-                var backwards = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-                logger.Info($"Selector Alt+Tab iniciado; VK_TAB, inverso={backwards}.");
-                messageLoop.Post(() => switcher.BeginAltTab(backwards));
-                return new IntPtr(1);
-            }
+            var key = data.VirtualKeyCode;
+            var keyEvent = sequence.Process(
+                key,
+                down,
+                up,
+                (data.Flags & 0x20) != 0, // LLKHF_ALTDOWN
+                (data.Flags & 0x01) != 0, // LLKHF_EXTENDED
+                down && key == NativeMethods.VK_TAB &&
+                    (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0);
 
-            if (switching && down && data.VirtualKeyCode == NativeMethods.VK_ESCAPE)
+            Action? action = keyEvent.Action switch
             {
-                switching = false;
-                logger.Info("Selector Alt+Tab cancelado con Escape.");
-                messageLoop.Post(switcher.CancelSelection);
-                return new IntPtr(1);
-            }
+                AltTabAction.Next => () => switcher.BeginAltTab(backwards: false),
+                AltTabAction.Previous => () => switcher.BeginAltTab(backwards: true),
+                AltTabAction.Cancel => switcher.CancelSelection,
+                AltTabAction.Confirm => switcher.ConfirmSelection,
+                _ => null
+            };
 
-            if (switching && down && data.VirtualKeyCode == NativeMethods.VK_RETURN)
+            if (action is not null)
             {
-                switching = false;
-                logger.Info("Selector Alt+Tab confirmado con Enter.");
-                messageLoop.Post(switcher.ConfirmSelection);
-                return new IntPtr(1);
+                var generation = dispatchGeneration;
+                if (!messageLoop.TryPost(() =>
+                    {
+                        if (!disposed && generation == dispatchGeneration) action();
+                    }))
+                {
+                    InvalidateSelection();
+                    logger.Error("No se pudo encolar una acción del selector Alt+Tab.");
+                }
+                if (keyEvent.Suppress) return new IntPtr(1);
             }
-
-            if (switching && up && data.VirtualKeyCode is NativeMethods.VK_MENU or NativeMethods.VK_LMENU or NativeMethods.VK_RMENU)
-            {
-                switching = false;
-                logger.Info($"Selector Alt+Tab confirmado al liberar Alt (VK {data.VirtualKeyCode}).");
-                messageLoop.Post(switcher.ConfirmSelection);
-                // La pulsación Tab se consume para evitar el selector del sistema,
-                // pero Alt-up debe llegar a Windows y a la ventana enfocada. Si se
-                // bloquea, el modificador queda retenido hasta la siguiente pulsación.
-                return NativeMethods.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
-            }
+            else if (keyEvent.Suppress) return new IntPtr(1);
         }
         catch (Exception exception)
         {
             logger.Error("Error procesando el hook Alt+Tab del selector.", exception);
-            switching = false;
-            messageLoop.Post(switcher.CancelSelection);
+            InvalidateSelection();
         }
 
         return NativeMethods.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
     }
+
+    private void InvalidateSelection()
+    {
+        dispatchGeneration++;
+        sequence.Cancel();
+        // Si PostMessage falla, invalida acciones aún en la cola y cierra
+        // el selector en el hilo que lo posee.
+        if (messageLoop.IsOnMessageLoopThread && switcher.IsVisible)
+            switcher.CancelSelection();
+    }
+}
+
+internal enum AltTabAction { None, Next, Previous, Confirm, Cancel }
+
+internal readonly record struct AltTabKeyEvent(AltTabAction Action, bool Suppress);
+
+internal sealed class AltTabKeySequence
+{
+    private readonly HashSet<uint> suppressedKeys = new();
+    private bool leftAlt;
+    private bool rightAlt;
+    private bool switching;
+
+    public void SetAltState(bool leftPressed, bool rightPressed)
+    {
+        leftAlt = leftPressed;
+        rightAlt = rightPressed;
+    }
+
+    public AltTabKeyEvent Process(uint key, bool down, bool up, bool altContext, bool extended, bool shift)
+    {
+        if (key is NativeMethods.VK_MENU or NativeMethods.VK_LMENU or NativeMethods.VK_RMENU)
+        {
+            var right = key == NativeMethods.VK_RMENU || (key == NativeMethods.VK_MENU && extended);
+            if (down || up)
+            {
+                if (right) rightAlt = down;
+                else leftAlt = down;
+            }
+
+            if (switching && up && !leftAlt && !rightAlt)
+            {
+                switching = false;
+                // Alt-up siempre llega a Windows para liberar el modificador.
+                return new(AltTabAction.Confirm, false);
+            }
+            return default;
+        }
+
+        if (up && suppressedKeys.Remove(key)) return new(AltTabAction.None, true);
+        if (!down) return default;
+        if (key == NativeMethods.VK_TAB && (altContext || leftAlt || rightAlt))
+        {
+            switching = true;
+            suppressedKeys.Add(key);
+            return new(shift ? AltTabAction.Previous : AltTabAction.Next, true);
+        }
+
+        if (switching && key is NativeMethods.VK_ESCAPE or NativeMethods.VK_RETURN)
+        {
+            switching = false;
+            suppressedKeys.Add(key);
+            return new(key == NativeMethods.VK_ESCAPE ? AltTabAction.Cancel : AltTabAction.Confirm, true);
+        }
+
+        // Las repeticiones de una tecla de cancelación/confirmación consumida
+        // tampoco deben llegar a la ventana que acaba de recuperar el foco.
+        return new(AltTabAction.None, suppressedKeys.Contains(key));
+    }
+
+    public void Cancel() => switching = false;
 }

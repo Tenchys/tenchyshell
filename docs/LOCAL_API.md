@@ -1,7 +1,8 @@
 # API local de TenchyShell para YASB
 
-La API está deshabilitada por defecto. Para activarla, añade `[api]` al TOML y
-reinicia TenchyShell:
+La API está deshabilitada en los valores incorporados. El perfil de ejemplo
+incluido en el instalador la habilita. Revisa `[api].enabled` en tu TOML y
+reinicia TenchyShell después de cambiarlo. Para activarla:
 
 ```toml
 [api]
@@ -9,8 +10,9 @@ enabled = true
 ```
 
 La API escucha únicamente en el Named Pipe `TenchyShell.LocalApi.v1`, con una
-ACL limitada al SID del usuario actual. No abre HTTP, TCP ni otro puerto de
-red. El límite es de cuatro conexiones simultáneas y 64 KiB por mensaje. Las
+ACL limitada al SID del usuario actual, con acceso de red denegado y una
+comprobación de que cada cliente pertenece a la misma sesión de Windows. No
+abre HTTP, TCP ni otro puerto de red. El límite es de cuatro conexiones simultáneas y 64 KiB por mensaje. Las
 solicitudes deben completarse en cinco segundos; una suscripción puede quedar
 abierta mientras el cliente siga conectado.
 
@@ -27,6 +29,10 @@ El transporte usa NDJSON UTF-8: cada línea es un objeto JSON independiente.
 Las respuestas tienen `type = "response"`, `ok`, `id` y `result` o `error`.
 Las suscripciones devuelven un snapshot inicial y después eventos con
 `type = "event"`, `topic` y `data`.
+La lista de temas debe contener al menos uno de `workspace`, `windows` o
+`applications`. La comparación ignora mayúsculas. Una lista ausente, vacía o
+con temas desconocidos devuelve `invalid_request` y conserva la suscripción
+anterior. Una conexión sin suscripción válida mantiene el plazo de inactividad.
 
 Métodos disponibles: `workspace.active.get`, `workspaces.get`,
 `applications.get`, `windows.get`, `workspace.switch` y
@@ -35,7 +41,9 @@ Métodos disponibles: `workspace.active.get`, `workspaces.get`,
 Los errores usan códigos estables como `invalid_request`,
 `unsupported_version`, `unknown_method`, `invalid_workspace`,
 `no_foreground_window`, `window_operation_rejected`, `message_too_large`,
-`timeout` y `connection_limit`.
+`timeout`, `operation_in_progress` y `connection_limit`. El error
+`operation_in_progress` indica que la operación ya había comenzado al vencer
+el plazo, por lo que se debe consultar el estado antes de repetirla.
 
 La consulta de aplicaciones es de sólo lectura y no expone rutas ni argumentos
 de lanzamiento. Un `HWND` se devuelve como texto hexadecimal; puede quedar

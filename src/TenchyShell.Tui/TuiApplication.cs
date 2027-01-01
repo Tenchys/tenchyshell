@@ -23,13 +23,18 @@ public sealed class TuiApplication
     private readonly List<Task> pendingUpdates = new();
     private readonly List<Timer> updateTimers = new();
     private readonly object updateSync = new();
+    private readonly object renderSync = new();
+    private readonly object apiUpdatesGate = new();
+    private LocalApiSnapshot? pendingApiSnapshot;
+    private LocalApiStateChangedEventArgs? pendingApiState;
+    private bool apiUpdateWorkerScheduled;
     private readonly CancellationTokenSource cancellation = new();
     private readonly Func<ILocalApiClient> apiClientFactory;
     private readonly Func<YaziShortcutReadResult> yaziReader;
     private readonly Func<int> widthProvider;
     private readonly Func<int> heightProvider;
     private readonly Func<string?> telemetryScriptPathResolver;
-    private ILocalApiClient? apiClient;
+    private volatile ILocalApiClient? apiClient;
     private LocalApiSnapshot? apiSnapshot;
     private string? apiError;
     private TuiMenu mainMenu;
@@ -69,7 +74,7 @@ public sealed class TuiApplication
         this.yaziReader = yaziReader ?? (() => new YaziShortcutReader().Read());
         this.widthProvider = widthProvider ?? GetWidth;
         this.heightProvider = heightProvider ?? GetHeight;
-        this.telemetryScriptPathResolver = telemetryScriptPathResolver ?? (() => TelemetrySummaryScriptLocator.Find(configurationPath));
+        this.telemetryScriptPathResolver = telemetryScriptPathResolver ?? (() => TelemetrySummaryScriptLocator.Find());
         mainMenu = new TuiMenu(new[]
         {
             new TuiMenuItem("info", "Información"),
@@ -177,7 +182,7 @@ public sealed class TuiApplication
         finally
         {
             foreach (var timer in updateTimers) timer.Dispose();
-            LeaveApi();
+            lock (renderSync) LeaveApi();
             cancellation.Cancel();
             Task[] updates;
             lock (updateSync) updates = pendingUpdates.ToArray();
@@ -189,6 +194,11 @@ public sealed class TuiApplication
     }
 
     public void HandleKey(ConsoleKey key)
+    {
+        lock (renderSync) HandleKeyCore(key);
+    }
+
+    private void HandleKeyCore(ConsoleKey key)
     {
         if (screen == Screen.Main)
         {
@@ -292,6 +302,8 @@ public sealed class TuiApplication
 
     private void StartRefresh(WidgetState state)
     {
+        lock (renderSync)
+        {
         lock (updateSync)
         {
             if (state.Pending)
@@ -301,7 +313,8 @@ public sealed class TuiApplication
             }
             if (cancellation.IsCancellationRequested) return;
             state.Pending = true;
-            var task = Task.Run(() => RefreshAsync(state), CancellationToken.None);
+            var widgetConfiguration = state.Configuration;
+            var task = Task.Run(() => RefreshAsync(state, widgetConfiguration), CancellationToken.None);
             pendingUpdates.Add(task);
             _ = task.ContinueWith(
                 _ =>
@@ -312,48 +325,57 @@ public sealed class TuiApplication
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
         }
+        }
     }
 
-    private async Task RefreshAsync(WidgetState state)
+    private async Task RefreshAsync(WidgetState state, TuiWidgetConfiguration widgetConfiguration)
     {
         try
         {
-            var result = state.Configuration.Type switch
+            var result = widgetConfiguration.Type switch
             {
-                TuiWidgetType.Static => WidgetExecutionResult.Success(state.Configuration.Source),
+                TuiWidgetType.Static => WidgetExecutionResult.Success(widgetConfiguration.Source),
                 TuiWidgetType.Configuration => WidgetExecutionResult.Success(
-                    TuiValueResolver.Resolve(configuration, state.Configuration.Source, configurationPath)),
-                TuiWidgetType.Command => await commandRunner.ExecuteAsync(state.Configuration, cancellation.Token),
+                    TuiValueResolver.Resolve(configuration, widgetConfiguration.Source, configurationPath)),
+                TuiWidgetType.Command => await commandRunner.ExecuteAsync(widgetConfiguration, cancellation.Token),
                 _ => WidgetExecutionResult.Failure("Tipo de widget no válido.")
             };
-            state.Result = result;
-            if (result.Succeeded)
+            lock (renderSync)
             {
-                state.LastSuccessfulResult = result;
-                state.LastError = null;
+                state.Result = result;
+                if (result.Succeeded)
+                {
+                    state.LastSuccessfulResult = result;
+                    state.LastError = null;
+                }
+                else state.LastError = result.Error;
             }
-            else state.LastError = result.Error;
-            if (!result.Succeeded) logger.Error($"Widget '{state.Configuration.Id}' falló: {result.Error}");
-            else logger.Info($"Widget '{state.Configuration.Id}' actualizado.");
+            if (!result.Succeeded) logger.Error($"Widget '{widgetConfiguration.Id}' falló: {result.Error}");
+            else logger.Info($"Widget '{widgetConfiguration.Id}' actualizado.");
         }
         catch (Exception exception)
         {
-            state.Result = WidgetExecutionResult.Failure(exception.Message);
-            logger.Error($"Widget '{state.Configuration.Id}' produjo un error aislado.", exception);
+            lock (renderSync) state.Result = WidgetExecutionResult.Failure(exception.Message);
+            logger.Error($"Widget '{widgetConfiguration.Id}' produjo un error aislado.", exception);
         }
         finally
         {
-            state.Pending = false;
-            if (screen is Screen.Widgets or Screen.Telemetry)
+            lock (renderSync)
             {
-                try { Render(); }
-                catch (Exception exception) { logger.Error("No se pudo redibujar la TUI tras actualizar un widget.", exception); }
+                state.Pending = false;
+                if (screen is Screen.Widgets or Screen.Telemetry)
+                {
+                    try { Render(); }
+                    catch (Exception exception) { logger.Error("No se pudo redibujar la TUI tras actualizar un widget.", exception); }
+                }
             }
         }
     }
 
     private void Render()
     {
+        lock (renderSync)
+        {
         output.Write("\x1b[2J\x1b[H");
         output.WriteLine(configuration.Tui.Title);
         output.WriteLine(new string('=', Math.Min(GetWidth(), Math.Max(20, configuration.Tui.Title.Length))));
@@ -366,6 +388,7 @@ public sealed class TuiApplication
             case Screen.Telemetry: RenderTelemetry(); break;
             case Screen.Yazi: RenderYazi(); break;
             case Screen.Help: RenderHelp(); break;
+        }
         }
     }
 
@@ -428,7 +451,7 @@ public sealed class TuiApplication
         var scriptPath = telemetryScriptPathResolver();
         if (string.IsNullOrWhiteSpace(scriptPath))
         {
-            telemetryState.Result = WidgetExecutionResult.Failure($"No se encontró scripts\\{TelemetrySummaryScriptLocator.ScriptFileName} junto a la configuración o instalación.");
+            telemetryState.Result = WidgetExecutionResult.Failure($"No se encontró scripts\\{TelemetrySummaryScriptLocator.ScriptFileName} junto a los binarios de TenchyShell.");
             telemetryState.LastError = telemetryState.Result.Error;
             return;
         }
@@ -438,7 +461,7 @@ public sealed class TuiApplication
             Id = "telemetry",
             Title = "Telemetría",
             Type = TuiWidgetType.Command,
-            Command = "powershell.exe",
+            Command = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
             Arguments = new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath },
             TimeoutMilliseconds = 60000,
             MaxOutputBytes = 16 * 1024,
@@ -492,13 +515,11 @@ public sealed class TuiApplication
         try
         {
             apiClient.ConnectAsync(cancellation.Token).GetAwaiter().GetResult();
+            apiError = apiClient.Error;
             if (apiClient.State == LocalApiClientState.Connected)
             {
-                apiSnapshot = apiClient.RequestSnapshotAsync(cancellation.Token).GetAwaiter().GetResult();
                 apiClient.SubscribeAsync(cancellation.Token).GetAwaiter().GetResult();
-                apiSnapshot ??= apiClient.Snapshot;
             }
-            apiError = apiClient.Error;
         }
         catch (Exception exception)
         {
@@ -510,29 +531,77 @@ public sealed class TuiApplication
     private void LeaveApi()
     {
         if (apiClient is null) return;
-        apiClient.SnapshotReceived -= OnApiSnapshot;
-        apiClient.UpdateReceived -= OnApiUpdate;
-        apiClient.StateChanged -= OnApiStateChanged;
-        try { apiClient.DisconnectAsync().GetAwaiter().GetResult(); } catch (Exception exception) { logger.Error("Falló el cierre de la API local en la TUI.", exception); }
-        try { apiClient.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+        var previous = apiClient;
         apiClient = null;
+        previous.SnapshotReceived -= OnApiSnapshot;
+        previous.UpdateReceived -= OnApiUpdate;
+        previous.StateChanged -= OnApiStateChanged;
+        lock (apiUpdatesGate) { pendingApiSnapshot = null; pendingApiState = null; }
+        try { previous.DisconnectAsync().GetAwaiter().GetResult(); } catch (Exception exception) { logger.Error("Falló el cierre de la API local en la TUI.", exception); }
+        try { previous.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
     }
 
-    private void OnApiSnapshot(object? sender, LocalApiSnapshotEventArgs args) => apiSnapshot = args.Snapshot;
+    private void OnApiSnapshot(object? sender, LocalApiSnapshotEventArgs args) =>
+        QueueApiUpdate(sender, args.Snapshot, null);
     private void OnApiStateChanged(object? sender, LocalApiStateChangedEventArgs args)
     {
-        apiError = args.Error;
-        if (screen == Screen.Api)
-        {
-            try { Render(); } catch (Exception exception) { logger.Error("No se pudo redibujar el estado de API local.", exception); }
-        }
+        QueueApiUpdate(sender, null, args);
     }
     private void OnApiUpdate(object? sender, LocalApiSnapshotEventArgs args)
     {
-        apiSnapshot = args.Snapshot;
-        if (screen == Screen.Api)
+        QueueApiUpdate(sender, args.Snapshot, null);
+    }
+
+    private void QueueApiUpdate(object? sender, LocalApiSnapshot? snapshot, LocalApiStateChangedEventArgs? state)
+    {
+        // El lector nunca espera al render ni a la conexión interactiva.
+        lock (apiUpdatesGate)
         {
-            try { Render(); } catch (Exception exception) { logger.Error("No se pudo redibujar la vista de API local.", exception); }
+            if (!ReferenceEquals(sender, apiClient)) return;
+            if (state is not null)
+            {
+                pendingApiState = state;
+                if (state.State != LocalApiClientState.Connected) pendingApiSnapshot = null;
+            }
+            if (snapshot is not null) pendingApiSnapshot = snapshot;
+            if (apiUpdateWorkerScheduled) return;
+            apiUpdateWorkerScheduled = true;
+            ThreadPool.QueueUserWorkItem(_ => ApplyApiUpdates());
+        }
+    }
+
+    private void ApplyApiUpdates()
+    {
+        while (true)
+        {
+            lock (renderSync)
+            {
+                LocalApiSnapshot? snapshot;
+                LocalApiStateChangedEventArgs? state;
+                lock (apiUpdatesGate)
+                {
+                    snapshot = pendingApiSnapshot;
+                    state = pendingApiState;
+                    pendingApiSnapshot = null;
+                    pendingApiState = null;
+                    if (snapshot is null && state is null)
+                    {
+                        apiUpdateWorkerScheduled = false;
+                        return;
+                    }
+                }
+                if (state is not null)
+                {
+                    apiError = state.Error;
+                    if (state.State != LocalApiClientState.Connected) apiSnapshot = null;
+                }
+                if (snapshot is not null) apiSnapshot = snapshot;
+                if (screen == Screen.Api)
+                {
+                    try { Render(); }
+                    catch (Exception exception) { logger.Error("No se pudo redibujar la vista de API local.", exception); }
+                }
+            }
         }
     }
 
@@ -577,9 +646,9 @@ public sealed class TuiApplication
     private void RenderApiDetails(LocalApiSnapshot snapshot)
     {
         var available = Math.Max(1, GetHeight() - 20);
-        foreach (var application in snapshot.Applications.Take(Math.Min(3, available))) output.WriteLine($"  App: {application.Name}");
+        foreach (var application in snapshot.Applications.Take(Math.Min(3, available))) output.WriteLine($"  App: {SafeText(application.Name)}");
         if (snapshot.Applications.Count > 3) output.WriteLine($"  … {snapshot.Applications.Count - 3} aplicaciones más");
-        foreach (var window in snapshot.Windows.Take(Math.Min(3, Math.Max(0, available - 4)))) output.WriteLine($"  Ventana: {window.Title}");
+        foreach (var window in snapshot.Windows.Take(Math.Min(3, Math.Max(0, available - 4)))) output.WriteLine($"  Ventana: {SafeText(window.Title)}");
         if (snapshot.Windows.Count > 3) output.WriteLine($"  … {snapshot.Windows.Count - 3} ventanas más");
     }
 
@@ -666,11 +735,14 @@ public sealed class TuiApplication
     private static string FormatResult(WidgetExecutionResult? result)
     {
         if (result is null) return "sin actualizar (Enter para actualizar)";
-        if (!result.Succeeded) return $"error: {result.Error}";
+        if (!result.Succeeded) return $"error: {SafeText(result.Error ?? string.Empty)}";
         return string.IsNullOrWhiteSpace(result.Output)
             ? "(sin salida)"
-            : result.Output.TrimEnd() + (result.Truncated ? " …[truncado]" : string.Empty);
+            : SafeText(result.Output.TrimEnd()) + (result.Truncated ? " …[truncado]" : string.Empty);
     }
+
+    private static string SafeText(string value) => new(value.Where(character =>
+        character is '\n' or '\r' or '\t' || !char.IsControl(character)).ToArray());
 
     private void RenderExit()
     {

@@ -6,7 +6,7 @@ public sealed class WindowSwitcherState
 {
     private readonly IReadOnlyList<WindowSwitcherItem> items;
 
-    public WindowSwitcherState(IEnumerable<WindowSwitcherItem> items)
+    public WindowSwitcherState(IEnumerable<WindowSwitcherItem> items, IntPtr foregroundWindow = default)
     {
         ArgumentNullException.ThrowIfNull(items);
 
@@ -17,6 +17,7 @@ public sealed class WindowSwitcherState
             .Where(item => item.Handle != IntPtr.Zero && !string.IsNullOrWhiteSpace(item.Title))
             .GroupBy(item => item.Handle)
             .Select(group => group.First())
+            .OrderByDescending(item => item.Handle == foregroundWindow)
             .ToArray();
     }
 

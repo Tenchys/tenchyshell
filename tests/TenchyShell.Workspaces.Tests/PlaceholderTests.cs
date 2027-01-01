@@ -51,6 +51,25 @@ public sealed class PlaceholderTests
     }
 
     [Fact]
+    public void WindowSwitcherStartsFromThePreviouslyFocusedWindow()
+    {
+        var state = new WindowSwitcherState(new[]
+        {
+            new WindowSwitcherItem((IntPtr)10, "First"),
+            new WindowSwitcherItem((IntPtr)20, "Focused"),
+            new WindowSwitcherItem((IntPtr)30, "Last")
+        }, (IntPtr)20);
+        Assert.Equal(new[] { (IntPtr)20, (IntPtr)10, (IntPtr)30 }, state.Items.Select(item => item.Handle));
+        Assert.Equal((IntPtr)20, state.SelectedItem?.Handle);
+        state.Move();
+        Assert.Equal((IntPtr)10, state.SelectedItem?.Handle);
+        state.Move(backwards: true);
+        Assert.Equal((IntPtr)20, state.SelectedItem?.Handle);
+        state.Move(backwards: true);
+        Assert.Equal((IntPtr)30, state.SelectedItem?.Handle);
+    }
+
+    [Fact]
     public void WindowSwitcherStateScrollsWhenSelectionPassesVisibleRows()
     {
         var state = new WindowSwitcherState(Enumerable.Range(1, 10)
@@ -386,6 +405,24 @@ public sealed class PlaceholderTests
         Assert.NotNull(nativeApi.LastShowCommand);
     }
 
+    [Fact]
+    public void WindowServiceChecksWindowStateInsteadOfPreviousVisibility()
+    {
+        var nativeApi = new FakeWindowNativeApi
+        {
+            ForegroundWindow = (IntPtr)123,
+            ProcessId = 20,
+            PreviousVisibility = false
+        };
+        var service = new WindowService(nativeApi, currentProcessId: 10);
+        Assert.True(service.MaximizeActiveWindow().Succeeded);
+        Assert.True(service.RestoreActiveWindow().Succeeded);
+
+        nativeApi.PreviousVisibility = true;
+        nativeApi.ApplyShowCommand = false;
+        Assert.False(service.MaximizeActiveWindow().Succeeded);
+    }
+
     private sealed class FakeWorkspaceWindowService : IWorkspaceWindowService
     {
         public IReadOnlyList<IntPtr> VisibleWindows { get; set; } = Array.Empty<IntPtr>();
@@ -397,12 +434,16 @@ public sealed class PlaceholderTests
         public List<IntPtr> HiddenWindows { get; } = new();
 
         public List<IntPtr> ShownWindows { get; } = new();
+        private readonly Dictionary<IntPtr, bool> visibility = new();
 
         public IntPtr LastFocusedWindow { get; private set; }
 
         public IReadOnlyList<IntPtr> GetVisibleTopLevelWindows() => VisibleWindows;
 
         public string GetWindowTitle(IntPtr windowHandle) => $"Window {windowHandle}";
+        public WorkspaceWindowMetadata GetWindowMetadata(IntPtr handle) =>
+            new(WindowExists(handle), visibility.GetValueOrDefault(handle, VisibleWindows.Contains(handle)),
+                false, GetWindowTitle(handle), true);
 
         public bool WindowExists(IntPtr windowHandle) => ExistingWindows?.Contains(windowHandle) ?? windowHandle != IntPtr.Zero;
 
@@ -410,6 +451,7 @@ public sealed class PlaceholderTests
 
         public void SetVisible(IntPtr windowHandle, bool visible)
         {
+            visibility[windowHandle] = visible;
             (visible ? ShownWindows : HiddenWindows).Add(windowHandle);
         }
 
@@ -445,6 +487,9 @@ public sealed class PlaceholderTests
         public uint? LastShowCommand { get; private set; }
 
         public bool FocusRequested { get; private set; }
+        public bool PreviousVisibility { get; set; } = true;
+        public bool ApplyShowCommand { get; set; } = true;
+        public bool Maximized { get; private set; }
 
         public IntPtr GetForegroundWindow() => ForegroundWindow;
 
@@ -498,8 +543,14 @@ public sealed class PlaceholderTests
         public bool ShowWindow(IntPtr windowHandle, uint command)
         {
             LastShowCommand = command;
-            return true;
+            if (ApplyShowCommand) Maximized = command == 3u;
+            return PreviousVisibility;
         }
+
+        public bool IsWindowVisible(IntPtr windowHandle) => true;
+        public bool IsWindowMaximized(IntPtr windowHandle) => Maximized;
+        public bool IsWindowMinimized(IntPtr windowHandle) => false;
+        public bool IsWindowHung(IntPtr windowHandle) => false;
 
         public bool FocusWindow(IntPtr windowHandle)
         {

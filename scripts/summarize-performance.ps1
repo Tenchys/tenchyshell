@@ -12,6 +12,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function Test-LiveInventoryEndpoint($Endpoint) {
+    if ($null -eq $Endpoint -or $Endpoint.method -cne "sha256_stream_v1" -or
+        $Endpoint.scope -cne "live-*.jsonl_and_owner" -or $Endpoint.status -isnot [string] -or
+        $Endpoint.status -cnotin @("absent", "empty", "complete") -or
+        ($Endpoint.fileCount -isnot [int] -and $Endpoint.fileCount -isnot [long]) -or
+        ($Endpoint.bytes -isnot [int] -and $Endpoint.bytes -isnot [long]) -or
+        $Endpoint.fileCount -lt 0 -or $Endpoint.bytes -lt 0) { return $false }
+    if ($Endpoint.status -ceq "absent") {
+        return $Endpoint.fileCount -eq 0 -and $Endpoint.bytes -eq 0 -and $null -eq $Endpoint.fingerprint
+    }
+    if ($Endpoint.fingerprint -isnot [string] -or $Endpoint.fingerprint -notmatch '^[0-9a-fA-F]{64}$') { return $false }
+    if ($Endpoint.status -ceq "empty") {
+        return $Endpoint.fileCount -eq 0 -and $Endpoint.bytes -eq 0 -and
+            $Endpoint.fingerprint -eq "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    }
+    return $Endpoint.fileCount -gt 0
+}
 $expectedMatrix = @(
     "Explorer/Idle",
     "TenchyShell/Idle",
@@ -150,12 +168,25 @@ foreach ($file in $files) {
     if ([int]$data.settings.repetitions -ne @($data.runs).Count) {
         throw "El archivo '$($file.FullName)' esta incompleto: no coincide el numero de repeticiones."
     }
+    if ($data.official -isnot [bool]) { throw "El indicador official debe ser booleano." }
     if ([bool]$data.official) {
         if ([int]$data.settings.repetitions -lt 5) {
             throw "El archivo oficial '$($file.FullName)' contiene menos de cinco repeticiones."
         }
         if ([string]::IsNullOrWhiteSpace([string]$data.environment.gitCommit) -or [bool]$data.environment.gitDirty) {
             throw "El archivo oficial '$($file.FullName)' debe proceder de un commit identificable y un arbol limpio."
+        }
+        # Los inventarios versionados identifican las capturas nuevas. Los lotes
+        # históricos conservan sus reglas de lectura anteriores solo si faltan ambas propiedades.
+        $hasEvidenceVersion = $null -ne $data.orchestration -and $null -ne $data.orchestration.PSObject.Properties['evidenceVersion']
+        $hasLiveInventory = $null -ne $data.diagnostic -and $null -ne $data.diagnostic.PSObject.Properties['liveInventory']
+        $hasInventoryEvidence = $hasEvidenceVersion -or $hasLiveInventory
+        if ($SchemaVersion -eq 3 -and $hasInventoryEvidence) {
+            if ($data.environment.gitCommit -isnot [string] -or $data.environment.gitCommit -notmatch '\A[0-9a-fA-F]{40}\z' -or
+                $data.environment.gitDirty -isnot [bool] -or $data.environment.gitDirty -or
+                $data.orchestration.releaseGitCommit -isnot [string] -or $data.orchestration.releaseGitCommit -notmatch '\A[0-9a-fA-F]{40}\z') {
+                throw "El archivo oficial '$($file.FullName)' debe identificar commits de 40 dígitos hexadecimales y un árbol limpio con gitDirty booleano."
+            }
         }
         if ([string]::IsNullOrWhiteSpace([string]$data.batchId)) {
             throw "El archivo oficial '$($file.FullName)' no contiene batchId."
@@ -164,7 +195,57 @@ foreach ($file in $files) {
             [int]$data.orchestration.version -ne $(if ($SchemaVersion -eq 3) { 2 } else { 1 }) -or -not [bool]$data.orchestration.completed) {
             throw "El archivo oficial '$($file.FullName)' no fue completado por el orquestador automatizado compatible."
         }
-        if ($SchemaVersion -eq 3 -and -not [bool]$data.orchestration.liveTelemetryUnchanged) {
+        $liveSuppressed = $null -ne $data.diagnostic -and
+            $data.diagnostic.telemetryIntegrity.applicable -eq $false -and
+            $data.diagnostic.telemetryIntegrity.status -eq "not_applicable" -and
+            $data.diagnostic.telemetryIntegrity.reason -eq "automated_benchmark_recorder_suppressed"
+        if ($SchemaVersion -eq 3 -and $hasInventoryEvidence -and
+            (($data.orchestration.evidenceVersion -isnot [int] -and $data.orchestration.evidenceVersion -isnot [long]) -or
+             $data.orchestration.evidenceVersion -ne 1 -or $null -eq $data.diagnostic.liveInventory)) {
+            throw "El archivo oficial '$($file.FullName)' carece de evidencia de inventario compatible."
+        }
+        if ($SchemaVersion -eq 3 -and $null -ne $data.diagnostic.liveInventory) {
+            $inventory = $data.diagnostic.liveInventory
+            if ($data.orchestration.completed -isnot [bool] -or
+                $data.orchestration.shellLifecycleManaged -isnot [bool] -or
+                ($data.scenario -eq "TenchyShell" -and -not $data.orchestration.shellLifecycleManaged) -or
+                $data.orchestration.idleToolManaged -isnot [bool] -or
+                ($data.phase -eq "Idle" -and -not $data.orchestration.idleToolManaged) -or
+                $data.orchestration.liveTelemetryUnchanged -isnot [bool] -or
+                $inventory.unchanged -isnot [bool] -or
+                -not $data.orchestration.liveTelemetryUnchanged -or
+                $inventory.unchanged -ne $data.orchestration.liveTelemetryUnchanged -or
+                @($data.orchestration.errors).Count -ne 0 -or
+                $null -eq $data.orchestration.errors -or
+                $data.diagnostic.officialUsable -isnot [bool] -or -not $data.diagnostic.officialUsable) {
+                throw "El archivo oficial '$($file.FullName)' contiene evidencia de orquestación contradictoria."
+            }
+            foreach ($endpoint in @($inventory.before, $inventory.after)) {
+                if (-not (Test-LiveInventoryEndpoint $endpoint)) {
+                    throw "El archivo oficial '$($file.FullName)' contiene un inventario inválido."
+                }
+            }
+            if ($inventory.before.status -cne $inventory.after.status -or
+                $inventory.before.fileCount -ne $inventory.after.fileCount -or
+                $inventory.before.bytes -ne $inventory.after.bytes -or
+                ($inventory.before.status -ne "absent" -and
+                    ([string]::IsNullOrWhiteSpace([string]$inventory.before.fingerprint) -or
+                     $inventory.before.fingerprint -cne $inventory.after.fingerprint))) {
+                throw "El archivo oficial '$($file.FullName)' contiene inventarios diferentes."
+            }
+            $integrity = $data.diagnostic.telemetryIntegrity
+            if ($null -eq $integrity -or $integrity.applicable -isnot [bool] -or
+                ($integrity.applicable -and ($integrity.complete -isnot [bool] -or -not $integrity.complete -or $integrity.status -cne "complete")) -or
+                (-not $integrity.applicable -and -not $liveSuppressed)) {
+                throw "El archivo oficial '$($file.FullName)' contiene telemetría inválida."
+            }
+        }
+        if ($null -ne $data.diagnostic.telemetryIntegrity -and -not $liveSuppressed -and
+            -not [bool]$data.diagnostic.telemetryIntegrity.complete) {
+            throw "El archivo oficial '$($file.FullName)' contiene una exportación de telemetría incompleta."
+        }
+        if ($SchemaVersion -eq 3 -and ($data.orchestration.liveTelemetryUnchanged -isnot [bool] -or
+            -not $data.orchestration.liveTelemetryUnchanged)) {
             throw "El archivo oficial '$($file.FullName)' no demuestra que la telemetría live permaneció intacta."
         }
         if ([string]$data.orchestration.releaseGitCommit -ne [string]$data.environment.gitCommit) {
@@ -435,7 +516,7 @@ $report.Add($(if ($SchemaVersion -eq 3) {
 }))
 $report.Add("- Explorer representa exclusivamente explorer.exe. Los hosts auxiliares de Windows se registran como externos y no se atribuyen a Explorer.")
 $report.Add($(if ($SchemaVersion -eq 3) {
-    "- Core contiene únicamente el PID principal; ShellSession añade TUI, bridge y descendientes iniciados por TenchyShell. El workload WezTerm/Yazi se presenta como Tool y también dentro de Total."
+    "- Core contiene únicamente el PID principal; ShellSession añade TUI y descendientes iniciados por TenchyShell. El workload WezTerm/Yazi se presenta como Tool y también dentro de Total."
 } else {
     "- El esquema 2 usa el agregado histórico Shell y no es válido como línea base del hito 0.8.7."
 }))

@@ -1,0 +1,727 @@
+# Tarea 01 — Correcciones de TenchyShell 0.9.0
+
+## Objetivo del hito
+
+La versión 0.9.0 queda fija durante el pulido de usabilidad. La
+[validación manual de Windows 11 LTSC con un monitor](01-validacion-usabilidad.md)
+define la aceptación actual para la candidata de uso diario con Explorer
+disponible. La meta de una sesión completa sin Explorer aún no se ha alcanzado.
+`--without-explorer` permite probar la transición en un entorno aislado y
+quedan funcionalidades pendientes para considerar terminado ese modo. Las
+referencias anteriores a otros entornos se conservan como antecedentes.
+
+La tarea 01 agrupa las correcciones (fixes) correspondientes a la versión
+0.9.0 de TenchyShell. La primera corrección aborda el arranque sin Explorer,
+su cierre seguro y la recuperación de la sesión. La segunda corrección aborda
+el manejo de Alt+Tab y el orden del selector de ventanas del workspace actual.
+Las correcciones adicionales que formen parte de este hito se documentarán en
+esta tarea.
+
+La revisión transversal de seguridad, estabilidad y rendimiento está
+documentada en [Auditoría de código de TenchyShell 0.9.0](01-auditoria.md).
+El estado de implementación y las validaciones pendientes se detallan al final
+de este documento.
+
+## Estado
+
+Investigación completada y correcciones incorporadas. Se acepta
+funcionalmente la candidata de uso diario en Windows 11 LTSC con un monitor
+y Explorer disponible, con los límites de evidencia documentados en la
+[matriz A01–A16](01-validacion-usabilidad.md#consolidación-de-la-aceptación-diaria).
+La revisión `01d460f` tiene 609/609 pruebas .NET y 53/53 Pester aprobadas.
+Los registros históricos no identifican la revisión por SHA. El PDB de la
+sesión reciente se verificó contra `01d460f`.
+
+La aceptación no cubre todas las variantes manuales. La TUI está deshabilitada
+en el perfil personal y el solapamiento de A15 no quedó acreditado. Los
+errores de identidad de ventanas tienen cobertura automatizada. Dos incidencias
+anteriores del supervisor, del 30 y 31/12, conservan causa indeterminada.
+La ronda B sin Explorer y las mediciones y variantes P2 siguen fuera de esta
+aceptación. Una sesión completa sin Explorer continúa pendiente.
+
+## Problema
+
+Al iniciar con `--without-explorer` y el perfil de prueba, el splash queda aparentemente detenido después del diagnóstico y del mensaje sobre la salida cooperativa de Explorer.
+
+## Investigación
+
+### Evidencia de la sesión del 23 de diciembre de 2026
+
+- A las 17:43:30 se registró un intento anterior sin resultado de cierre ni error registrado. Se desconoce si alcanzó a enviar la solicitud.
+- A las 17:44:16.178686 comenzó la transición de la sesión `732c4b65a6e14cf38c70a8df849052e5`.
+- A las 17:44:57.560680 se agotaron cuatro intentos. Durante 41,382 segundos el arranque esperó a que desapareciera `explorer.exe`. Los cuatro intentos registraron `Shell_TrayWnd` ausente con el proceso residual PID 1640. TenchyShell informó el error y finalizó.
+- A las 17:45:57 otro arranque confirmó que Explorer estaba completamente ausente y TenchyShell inició correctamente. Se desconoce cómo y cuándo terminó el proceso residual.
+
+La evidencia confirma que la bandeja ya había desaparecido y Explorer seguía ejecutándose durante la espera. Queda por determinar si el intento de las 17:44 envió la solicitud o encontró la bandeja ausente desde el principio.
+
+### Implementación previa al cambio
+
+- `ShellHost.Run` configura los hotkeys y llama a `StopExplorerAfterHotkeys` dentro del callback inicial de `MessageLoopHost.Run`.
+- `MessageLoopHost.Run` ejecuta el registro efectivo mediante `RegisterHotKey` y comienza a procesar los mensajes después del callback. Durante la transición, el atajo de recuperación carece de registro efectivo y el splash no procesa mensajes de su cola.
+- `ExplorerShellController.TryExitCurrentSession` identifica `Shell_TrayWnd` y el proceso Explorer asociado en la sesión actual. Envía `WM_USER + 436` mediante `PostMessage` para solicitar la salida cooperativa.
+- El controlador espera hasta 8 segundos por intento, con cuatro intentos máximos y pausas de 2 segundos entre ellos. Las esperas de 100 ms bloquean el hilo de arranque. Los mensajes de los intentos se acumulan hasta el resultado final.
+- Se exige que la bandeja y todos los procesos `explorer.exe` de la sesión permanezcan ausentes durante 2 segundos después de una solicitud. Si la bandeja ya estaba ausente al empezar y no hay procesos, se acepta una única muestra.
+- Cuando desaparece la bandeja y queda el PID residual, el controlador sigue esperando. El nuevo intento carece de una ventana destinataria si la bandeja continúa ausente.
+- Se aborta si aparece un PID diferente durante el muestreo, pero cada reintento vuelve a obtener el proceso objetivo. Un reemplazo entre intentos puede convertirse en el nuevo objetivo.
+- `OnRecoveryRequested` bloquea el lanzamiento de Explorer cuando detecta un proceso residual. En un fallo de arranque posterior al cierre de la bandeja, tampoco existe una restauración verificada antes de liberar los recursos de TenchyShell.
+- `StartupProgress` carece de una fase explícita para la transición de Explorer. El error puede ocurrir entre fases, cuando el progreso no tiene un módulo activo.
+
+Archivos principales:
+
+- `src/TenchyShell.App/ShellHost.cs`
+- `src/TenchyShell.Win32/MessageLoopHost.cs`
+- `src/TenchyShell.Win32/ExplorerShellController.cs`
+- `src/TenchyShell.Win32/StartupSplashWindow.cs`
+- `src/TenchyShell.Core/Startup/StartupProgress.cs`
+- `tests/TenchyShell.Win32.Tests/ExplorerShellControllerTests.cs`
+- `docs/OPERATIONS.md`
+
+### Comportamiento de Windows
+
+- `PostMessageW` devuelve el resultado de encolar el mensaje. La aplicación destinataria puede tardar en procesarlo y la llamada no confirma que la solicitud de salida haya finalizado.
+- El rango `WM_USER` admite mensajes privados de una clase de ventana. El significado concreto de `WM_USER + 436` empleado por Explorer carece de un contrato público de Microsoft.
+- `GetShellWindow` permite comprobar la ventana de escritorio del shell. Debe combinarse con la detección de `Shell_TrayWnd`, la identidad del proceso propietario y el estado de los procesos Explorer de la sesión.
+- Un handle válido al proceso permite esperar su estado señalizado y comprobar su terminación. Mantener la identidad del objetivo mediante el handle y, cuando sea necesario, PID y hora de inicio permite detectar sustituciones durante el cierre.
+- `RegisterHotKey` entrega `WM_HOTKEY` mediante la cola de mensajes. La recuperación requiere que el registro se complete y que el hilo procese esa cola.
+- `TerminateProcess` termina el proceso incondicionalmente y puede dejar datos y estado de DLL sin finalizar. Desde otro proceso, la llamada es asíncrona; incluso un resultado satisfactorio exige esperar la terminación real.
+- Shell Launcher de Windows no está disponible en Windows 11 Pro. La tarea mantiene la transición temporal del proyecto.
+
+### Alternativa experimental: Restart Manager
+
+Restart Manager es una API pública de Windows orientada a instaladores y actualizaciones. Permite estudiar una solicitud de cierre cooperativo adicional en una VM o usuario secundario.
+
+1. Crear una sesión de Restart Manager y registrar exclusivamente el proceso Explorer identificado mediante `RM_UNIQUE_PROCESS` (PID y hora de creación) con `RmRegisterResources`.
+2. Consultar los afectados mediante `RmGetList` y comprobar que pertenecen al proceso y sesión autorizados. Abortar la prueba si se identifican otros procesos o sesiones.
+3. Solicitar `RmShutdown` sin la opción de cierre forzado y verificar el estado del shell y del proceso con los mismos criterios del cierre actual.
+4. En una reversión, evaluar `RmRestart` y comprobar el retorno de la superficie de Explorer.
+5. Cerrar la sesión de Restart Manager y comparar resultados, tiempos, impacto sobre aplicaciones y capacidad de recuperación con el método actual.
+
+Su compatibilidad concreta con Explorer, la recuperación y la permanencia de Explorer cerrado requieren evidencia experimental. No se presume que Restart Manager evite un relanzamiento posterior por Windows.
+
+### Propuesta de recuperación ante cierre residual al inicio de sesión
+
+Es posible identificar un cierre incompleto de Explorer. El caso observado tiene una señal especialmente útil: las superficies del shell desaparecieron, pero el proceso permaneció vivo después de agotar la espera. El estado residual indica que el cierre no ha terminado. La causa concreta puede ser una espera interna, una operación pendiente o una extensión de shell; el tiempo transcurrido por sí solo no diagnostica un bloqueo interno.
+
+El arranque automático de TenchyShell al iniciar sesión reduce la probabilidad de que el usuario haya comenzado operaciones con Explorer. Aun así, el shell de Windows puede alojar extensiones COM y operaciones sobre archivos. La desaparición de sus ventanas y los contadores de CPU o I/O no demuestran que esas operaciones hayan terminado. Los contadores de I/O disponibles son agregados y no identifican transacciones o llamadas pendientes.
+
+Se propone un cierre forzado opcional para el perfil de inicio de sesión sin Explorer, expresamente habilitado por el usuario. La ruta normal seguirá siendo cooperativa. La decisión automática de aplicar el fallback se basará en estas condiciones verificables:
+
+1. Antes de solicitar la salida, identificar el Explorer que posee la bandeja y la ventana del escritorio mediante `GetWindowThreadProcessId`. Comprobar su ejecutable real, la sesión actual y la identidad de la instancia mediante PID, hora de creación y un handle mantenido hasta finalizar la transición. Si ya está residual al comenzar y no existe evidencia de la identidad del shell original, informar el estado y solicitar intervención explícita.
+2. Registrar el hotkey de recuperación y disponer de un message loop operativo. Solicitar primero la salida cooperativa al objetivo identificado. Esperar el plazo configurado, inicialmente los 8 segundos existentes, y registrar la evolución del estado.
+3. Si transcurrido el plazo el handle original continúa sin señalizar, comprobar que tanto `Shell_TrayWnd` como la ventana de escritorio han permanecido ausentes durante al menos 2 segundos. Comprobar también que ningún Explorer adicional de la sesión apareció y que no hay ventanas de carpetas, diálogos de archivos u otras ventanas de aplicación atribuibles al objetivo mediante enumeración y PID. Si existe actividad visible, un propietario ambiguo, un nuevo proceso o una consulta inconclusa, abortar el fallback. Las comprobaciones reducen el riesgo residual, pero no certifican la inexistencia de operaciones internas.
+4. Revalidar inmediatamente identidad, sesión, ausencia de las superficies y cancelación. Cuando el perfil autorizó esta ruta y todas las condiciones se mantienen, emitir una única solicitud `TerminateProcess` sobre el handle verificado, con el permiso `PROCESS_TERMINATE` y sin elevar privilegios. Una terminación decidida a la vez que el proceso sale por sí mismo debe tratarse comprobando el estado real del mismo handle.
+5. Esperar fuera del hilo de mensajes a que se señalice el handle, con un plazo inicialmente propuesto de 5 segundos. `TerminateProcess` inicia la terminación, mientras que el proceso puede seguir vivo hasta que sus operaciones de I/O pendientes terminen o se cancelen. Confirmar también ausencia de Explorer y de sus superficies durante el intervalo estable de 2 segundos antes de activar el área completa del monitor.
+6. Si la terminación falla, la espera vence o Windows relanza Explorer, finalizar la transición de forma observable y recuperar el shell de manera verificada. No lanzar nuevas terminaciones sobre otros PIDs. Si persiste una instancia que impide restaurar el escritorio, mantener accesible la recuperación mediante el Administrador de tareas y comunicar el estado y el error.
+
+Los plazos son valores iniciales para experimentar en un entorno controlado. El cierre forzado debe contabilizarse y distinguirse del cierre cooperativo en los logs y el resultado. Una prueba con inicio de sesión reciente permitirá evaluar su utilidad, así como casos de copia de archivos, extensiones, relanzamiento y cancelación. Las operaciones de I/O y las extensiones internas pueden dejar trabajo incompleto si el proceso se termina forzosamente.
+
+### Fuentes oficiales
+
+- [PostMessageW](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-postmessagew).
+- [WM_USER](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-user).
+- [GetShellWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getshellwindow).
+- [Terminación de procesos](https://learn.microsoft.com/en-us/windows/win32/procthread/terminating-a-process).
+- [WM_HOTKEY](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-hotkey).
+- [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess).
+- [Requisitos de Shell Launcher](https://learn.microsoft.com/windows/configuration/shell-launcher/).
+- [Restart Manager](https://learn.microsoft.com/en-us/windows/desktop/rstmgr/about-restart-manager).
+- [RmShutdown](https://learn.microsoft.com/windows/win32/api/restartmanager/nf-restartmanager-rmshutdown).
+- [OpenProcess](https://learn.microsoft.com/en-us/windows/desktop/api/processthreadsapi/nf-processthreadsapi-openprocess).
+- [GetProcessTimes](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
+- [ProcessIdToSessionId](https://learn.microsoft.com/en-us/windows/desktop/api/processthreadsapi/nf-processthreadsapi-processidtosessionid).
+- [QueryFullProcessImageName](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamea).
+- [EnumWindows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows).
+- [GetWindowThreadProcessId](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getwindowthreadprocessid).
+- [Extensiones del shell](https://learn.microsoft.com/windows/win32/shell/shell-exts).
+- [IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation).
+- [GetProcessIoCounters](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getprocessiocounters).
+
+## Implementación de la tarea
+
+La transición de Explorer se realiza después de registrar el hotkey
+obligatorio de recuperación. El cierre se ejecuta en un trabajador temporal
+fuera del hilo Win32, con cancelación y actualizaciones de progreso en el
+splash y los logs. La consola muestra el progreso si se habilita el log de
+consola y muestra los errores de transición. Los hotkeys opcionales se
+registran y los módulos que dependen de la sesión se preparan después de
+verificar el estado final.
+
+- El cierre cooperativo conserva el mensaje privado empleado anteriormente.
+  La espera total utiliza un reloj monotónico y tiene un plazo de 8 segundos,
+  con hasta cuatro solicitudes separadas por 2 segundos únicamente mientras
+  las superficies del shell original existan. Se exigen 2 segundos continuos
+  de ausencia antes de declarar éxito, incluso si Explorer estaba ausente al
+  inicio.
+- Se identifica al Explorer original por el handle, PID, hora de creación,
+  ejecutable y sesión. La observación combina la bandeja, la ventana de
+  escritorio y los procesos Explorer de la sesión. La aparición de una
+  instancia nueva impide continuar.
+- La opción explícita `--force-explorer-residual` autoriza una única solicitud
+  `TerminateProcess` sobre el handle del proceso original tras agotar el
+  plazo cooperativo, si sus superficies permanecen ausentes y se verifican
+  su identidad, permisos, ausencia de ventanas de aplicación y cancelación.
+  Se esperan hasta 5 segundos para comprobar la terminación y los 2 segundos
+  de ausencia estable. El resultado distingue la solicitud forzada.
+- Al recibir el resultado del trabajador, el hilo Win32 vuelve a observar
+  Explorer antes de habilitar el área completa del monitor y continuar el
+  arranque.
+- El hotkey de recuperación y Ctrl+C cancelan la transición. La recuperación
+  espera la resolución del trabajador y comprueba el estado resultante. La
+  espera de recuperación después de una transición incompleta tiene un plazo
+  de hasta 12 segundos para dejar margen a un mensaje de salida encolado.
+  Al detectar la ausencia estable, puede iniciar Explorer una vez. Se
+  comprueba la presencia estable del escritorio y la barra de tareas antes
+  de declarar la sesión recuperada. Si la recuperación queda inconclusa, se
+  informa la situación y permanece disponible el Administrador de tareas.
+- Durante `--automated-benchmark` se conserva la recuperación manual de
+  Explorer. El cierre forzado es incompatible con este modo, así como con
+  `--check`, `--tui`, `--launch`, `--session` y
+  `--diagnose-packaged`.
+- Se añadieron pruebas simuladas de la observación y de las rutas de cierre
+  cooperativo y forzado, pruebas de validación de los argumentos y pruebas
+  de la fase Explorer en el progreso de inicio.
+
+### Resultados de la validación automatizada
+
+La solución compiló para .NET 10 en Release con 0 errores y 0 advertencias.
+El resultado de las pruebas fue el siguiente.
+
+| Proyecto | Aprobadas | Total |
+| --- | ---: | ---: |
+| Win32 | 62 | 62 |
+| Core | 178 | 178 |
+| Workspaces | 37 | 37 |
+| App | 13 | 16 |
+| Total | 290 | 293 |
+
+Las pruebas Win32 incluyen la verificación del orden de registro del hotkey y
+la transición de Explorer. Las pruebas App incluyen la validación de los
+argumentos de inicio de la ruta forzada.
+
+La repetición enfocada de la tarea aprobó las 60 pruebas: 45 de cierre y
+message loop, 8 de progreso de arranque y 7 de argumentos de inicio.
+
+Las tres fallas de App se produjeron en `LocalApiServerTests`.
+
+- `WriteFailureLogsConnectionAndReleasesSlotForAnotherClient` agotó el tiempo de espera.
+- `FifthClientReceivesConnectionLimitResponse` agotó el tiempo de espera.
+- `InterestedClientsShareOneSnapshotAndTopicFilter` recibió `ok:false`.
+
+Las tres pruebas se repitieron individualmente fuera del sandbox y presentaron
+los mismos fallos. Se observó una instancia real activa de TenchyShell.
+La canalización `TenchyShell.LocalApi.v1` seguía presente al terminar las pruebas.
+La API local usa un nombre fijo para su canalización, por lo que una posible
+interferencia entre la instancia activa y las pruebas es una explicación
+probable que queda por confirmar. La instancia observada permaneció en
+ejecución. La suite completa requiere una nueva validación en un entorno
+sin esa instancia.
+
+### Ejecución y validación pendiente
+
+Para probar el comportamiento predeterminado con cierre cooperativo, desde
+la raíz del repositorio en una VM o usuario secundario:
+
+```powershell
+dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj --configuration Release -- --without-explorer config/TenchyShell.without-explorer.example.toml
+```
+
+Para probar el cierre forzado opcional al inicio de sesión, una vez que
+Explorer tenga el escritorio y la barra disponibles, y con los datos
+guardados:
+
+```powershell
+dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj --configuration Release -- --without-explorer --force-explorer-residual config/TenchyShell.without-explorer.example.toml
+```
+
+Un residual ya presente al inicio carece de evidencia de pertenecer al
+shell original de esta transición. Por seguridad, el fallback queda
+inhabilitado en ese caso. Si Explorer todavía se está inicializando al
+lanzar TenchyShell, la observación inicial puede ser inconclusa o detectar
+su aparición durante la espera, y el arranque puede abortar. La autorización
+del cierre forzado es manual mediante el argumento de inicio. Las
+comprobaciones de ventanas e identidad reducen los riesgos, pero no pueden
+garantizar la ausencia de una operación interna de Explorer.
+
+El procedimiento y las pruebas manuales quedan documentados en
+[`docs/OPERATIONS.md`](../docs/OPERATIONS.md) y
+[`docs/MANUAL_TESTING.md`](../docs/MANUAL_TESTING.md).
+
+## Alcance acordado
+
+- Mantener el cierre cooperativo como ruta normal. Identificar la sesión, las ventanas del shell y el proceso objetivo antes de enviar la solicitud. Conservar esa identidad entre intentos.
+- Distinguir los estados de shell activo, bandeja ausente, escritorio ausente, proceso residual, proceso relanzado, ausencia total y estado ambiguo. Informar los estados y los errores de Win32 de forma observable.
+- Garantizar el registro efectivo del hotkey de recuperación antes de solicitar la salida de Explorer. Abortar la transición si falla este registro.
+- Mantener operativo un único message loop durante la transición. Realizar la espera acotada y cancelable fuera de su hilo y publicar el progreso y el resultado en el hilo propietario de las ventanas.
+- Exponer una fase de transición de Explorer en el splash. Mostrar el intento, el tiempo transcurrido, el estado encontrado y el motivo de fallo. Cerrar la superficie cuando el inicio finalice o aborte.
+- Verificar que han desaparecido tanto las ventanas del shell como todos los procesos Explorer pertinentes de la sesión, con un intervalo continuo de estabilidad que también aplique cuando Explorer ya estaba ausente al arrancar.
+- Iniciar los módulos dependientes y habilitar el área completa del monitor únicamente después de verificar la ausencia total. Si reaparece Explorer durante la transición, identificar el riesgo de reinicio y abortar de forma segura.
+- Permitir que el hotkey de recuperación y Ctrl+C cancelen nuevos intentos de cierre. Una solicitud ya encolada puede seguir ejecutándose; la recuperación debe resolver primero la transición y comprobar el estado resultante.
+- Si el cierre falla parcialmente, conservar una ruta de recuperación funcional y verificar que reaparezcan las ventanas correspondientes a Explorer antes de considerar recuperada la sesión. Los procesos residuales o múltiples exigen un diagnóstico explícito y pueden requerir intervención desde una terminal o el Administrador de tareas.
+- Evaluar Restart Manager únicamente en un entorno controlado.
+- Mantener una salida cooperativa por defecto. Validar la propuesta de cierre forzado opcional del perfil de inicio de sesión mediante la política acotada anterior. La autorización de dicho perfil debe ser explícita y la ausencia de ventanas o actividad visible se tratará como una señal parcial. Evitar cualquier terminación indiscriminada por nombre de proceso.
+- Mantener intactos Winlogon y los mecanismos de recuperación de Windows. Conservar el contrato específico de `--automated-benchmark`.
+
+La ausencia estable durante un intervalo permite comprobar el éxito del cierre en ese momento. Windows u otra aplicación pueden relanzar Explorer después. Cualquier comprobación posterior debe ser acotada o basada en eventos, comunicar el cambio y ajustar la política del área de trabajo según corresponda. La transición no debe convertirse en un ciclo permanente de terminación de procesos.
+
+## Criterios de aceptación
+
+### Pruebas automatizadas
+
+- El arranque normal sigue funcionando.
+- Una solicitud de cierre se emite únicamente después del registro efectivo del hotkey obligatorio. El fallo de registro evita la solicitud.
+- La transición distingue cierre completo, proceso residual persistente, relanzamiento entre muestras o intentos, ausencia inicial, múltiples procesos, sesión ajena y rechazo del mensaje.
+- Se exige el intervalo de ausencia estable en cada ruta de éxito, con un límite temporal de espera comprobable.
+- La cancelación evita solicitudes adicionales y evita declarar preparado el shell después de una transición cancelada.
+- El error de transición se propaga a la consola, el log y el splash, y ningún componente dependiente arranca después de un fallo.
+- La recuperación distingue una sesión que conserva Explorer, un proceso residual y una sesión que requiere restauración.
+- Con el fallback autorizado, únicamente se puede terminar una vez el proceso original, en la sesión actual, después de agotar el plazo cooperativo y verificar todas las condiciones. La ruta sin autorización jamás termina el proceso forzosamente.
+- El fallback no actúa ante una identidad desconocida, PID sustituido, proceso adicional, superficies activas, ventanas de aplicación, consulta fallida o cancelación previa a la solicitud.
+- Una llamada de terminación satisfactoria sin handle señalizado sigue siendo una transición pendiente. Cualquier fallo, timeout o relanzamiento interrumpe el arranque sin Explorer y activa la recuperación.
+- La solución compila en Release para .NET 10 y las pruebas existentes y nuevas pasan.
+
+### Pruebas manuales en Windows 11 Pro
+
+Realizar en una VM o usuario secundario, con una terminal funcional y una ruta de recuperación independiente de TenchyShell.
+
+1. Ejecutar el arranque normal con Explorer disponible y verificar los hotkeys.
+2. Ejecutar `--without-explorer` y comprobar el progreso del splash, la respuesta del hotkey de recuperación durante la espera y el cierre completo normal.
+3. Confirmar que desaparecen `Shell_TrayWnd`, la ventana de escritorio del shell y los procesos `explorer.exe` de la sesión durante el intervalo exigido. Registrar tiempos y estados.
+4. Reproducir el caso residual, además de múltiples procesos o un reinicio de Explorer, y comprobar que TenchyShell informa la situación, evita continuar en modo sin Explorer y no se queda bloqueado.
+5. Cancelar con el hotkey de recuperación y con Ctrl+C en diferentes fases de la transición. Verificar el resultado de la recuperación y que no permanezcan intentos pendientes.
+6. Recuperar una sesión tras un fallo posterior a la salida de Explorer y comprobar que vuelven el escritorio y la barra de tareas.
+7. Comprobar que el arranque exitoso usa el área completa del monitor y que el retorno de Explorer restablece el área de trabajo habitual.
+8. Comparar la ruta cooperativa actual con la alternativa Restart Manager en un entorno controlado y registrar sus resultados.
+9. Confirmar que Winlogon permanece intacto y que las aplicaciones de otras sesiones conservan sus procesos.
+10. Con el fallback opcional activado en un inicio de sesión reciente, reproducir un cierre residual del proceso identificado y verificar terminación, intervalo de estabilidad, inicio de TenchyShell y registro del motivo. Probar asimismo ventanas de archivos y transferencias visibles, fallo de acceso, PID sustituido, cancelación y relanzamiento. Verificar que el perfil normal conserva el cierre cooperativo y que nunca se termina un proceso ajeno.
+
+## Corrección 02 — Selector de ventanas Alt+Tab
+
+Investigación inicial realizada. Implementación y validación pendientes.
+
+### Problema observado
+
+El selector permanece abierto al soltar Alt y el usuario debe presionar Enter
+para confirmar la aplicación seleccionada. La ventana que tenía el foco antes
+de abrir el selector debe ocupar la primera posición de la lista.
+
+### Comportamiento actual del código
+
+- [`WindowSwitcherAltTabHook`](../src/TenchyShell.Win32/WindowSwitcherAltTabHook.cs)
+  captura Tab cuando `GetAsyncKeyState` indica que Alt está presionado, encola
+  `BeginAltTab` en cada pulsación y encola `ConfirmSelection` al recibir
+  Alt-up. Escape y Enter también finalizan la secuencia. El diseño ya contempla
+  la confirmación al liberar Alt, por lo que hace falta comprobar por qué esa
+  ruta no se completa en la ejecución observada. La causa exacta del requisito
+  de presionar Enter permanece pendiente de confirmar.
+- [`ShellHost`](../src/TenchyShell.App/ShellHost.cs) instala el hook especial
+  únicamente cuando la configuración coincide textualmente con `Alt+Tab`.
+  Otros atajos abren o cierran el selector mediante `Toggle`. El parser de
+  atajos admite variantes de espacios y orden, por lo que conviene comparar
+  la combinación normalizada.
+- [`WindowSwitcherWindow`](../src/TenchyShell.Win32/WindowSwitcherWindow.cs)
+  construye la lista a partir del snapshot del workspace y registra
+  posteriormente la ventana que tenía el foco. `BeginAltTab` avanza la
+  selección después de mostrar el selector. La lista carece de una prioridad
+  explícita para la ventana enfocada y la confirmación carece de una guardia
+  de visibilidad contra mensajes duplicados o pendientes.
+- [`WorkspaceManager`](../src/TenchyShell.Workspaces/WorkspaceManager.cs)
+  mantiene las ventanas de cada workspace en un `HashSet` de HWND. El
+  snapshot conserva ese orden de recorrido, independiente del foco actual.
+- [`WindowSwitcherState`](../src/TenchyShell.Core/Windows/WindowSwitcherState.cs)
+  filtra entradas inválidas y duplicadas, comienza en el índice cero y ya
+  dispone de navegación cíclica hacia adelante y atrás.
+- El estado de captura del hook usa una bandera independiente de la
+  visibilidad del selector. También finaliza la secuencia al liberar
+  cualquiera de los dos Alt, descarta el resultado de encolar acciones y
+  registra eventos sincrónicamente desde el callback. Deben evaluarse estas
+  condiciones al investigar la reproducción.
+
+### Comportamiento esperado
+
+- Capturar el HWND que tiene el foco al iniciar la secuencia de Alt+Tab y
+  situar su entrada válida en el primer lugar del selector. Conservar el
+  orden relativo de las demás entradas del snapshot y el filtro del workspace
+  actual. Si la ventana enfocada no es candidata, comenzar en la primera
+  entrada válida.
+- Al presionar Alt+Tab por primera vez, abrir el selector y seleccionar la
+  ventana siguiente a la enfocada, cuando exista. Mantener Alt y pulsar Tab
+  repetidamente para recorrer las opciones de forma cíclica, sin reconstruir
+  el snapshot en cada pulsación. Shift+Tab recorre la lista en sentido inverso.
+- Al liberar el último Alt presionado, confirmar una sola vez la entrada
+  seleccionada, enfocar la ventana si sigue siendo válida y ocultar el
+  selector. Escape cancela la selección, oculta el selector y recupera el
+  foco anterior. Enter puede confirmar anticipadamente.
+- Conservar la semántica de los atajos alternativos configurables, incluyendo
+  la navegación y la confirmación con Enter o cancelación con Escape.
+- Mantener el callback del hook breve. Evaluar el contexto Alt de los datos
+  del evento de teclado, el seguimiento de Alt izquierdo y derecho y una
+  gestión explícita de la secuencia y de las acciones encoladas. Propagar
+  Alt-up a Windows para preservar el estado del modificador.
+- Conservar la revalidación del HWND y el tratamiento existente de fallos de
+  foco. Evitar que eventos tardíos confirmen una selección después de cerrarse
+  el selector. Actualizar el texto de ayuda visible para explicar la
+  confirmación al soltar Alt.
+
+### Criterios de aceptación
+
+Pruebas automatizadas de lógica sin sesión gráfica:
+
+- Lista con el HWND enfocado primero y orden relativo de las demás entradas
+  conservado, incluso si el foco estaba inicialmente al final de la lista.
+- Ventanas inválidas, duplicadas, sin título, sin candidato enfocado, lista
+  vacía y lista con una sola ventana.
+- Una pulsación inicial selecciona la siguiente ventana, pulsaciones
+  sucesivas avanzan cíclicamente y Shift+Tab recorre en sentido inverso.
+- El último Alt-up confirma exactamente una vez. Soltar Alt izquierdo
+  mientras el derecho permanece presionado conserva la secuencia.
+- Escape y Enter finalizan la secuencia; un Alt-up posterior o una acción
+  duplicada carecen de efecto sobre el selector cerrado.
+- Los atajos alternativos conservan su comportamiento.
+
+Validación manual en Windows 11 Pro:
+
+1. Abrir al menos tres aplicaciones del mismo workspace y verificar el
+   orden inicial, la selección del siguiente elemento y la confirmación al
+   liberar Alt, sin presionar Enter.
+2. Repetir Alt+Tab rápidamente, recorrer la lista en ambos sentidos y
+   confirmar y cancelar secuencias consecutivas. Probar Alt izquierdo,
+   derecho y la combinación de ambos.
+3. Confirmar que la ventana del selector desaparece y la aplicación
+   seleccionada recibe el foco. Verificar una ventana minimizada, una que
+   desaparece durante la selección y una con restricciones de foco.
+4. Comprobar un workspace vacío, uno con una sola aplicación, varios
+   workspaces, varios monitores y un atajo alternativo configurado.
+5. Validar con Explorer disponible y en el escenario controlado sin
+   Explorer, comprobar logs de captura, navegación y confirmación y
+   compilar y ejecutar las pruebas relevantes en Release.
+
+## Auditoría de seguridad, estabilidad y rendimiento
+
+La revisión estática identificó 34 hallazgos y oportunidades de rendimiento
+que requieren medición. El informe [01-auditoria.md](01-auditoria.md)
+registra evidencia, impacto, propuesta de corrección y verificación para
+cada hallazgo.
+
+Prioridades propuestas para las próximas fases de la tarea:
+
+- P1. Recuperación e identidad de ventanas, disponibilidad del message
+  loop, integridad de solicitudes IPC, resolución de scripts y seguridad
+  de empaquetado/publicación y limpieza de procesos de pruebas.
+- P2. Límites y cancelación de IPC, widgets y notificaciones; consistencia
+  de instalación, migración, configuración y telemetría.
+- P3. Verificación del estado Win32, identidad en restauraciones de
+  ventanas minimizadas y configuración de ejemplo.
+
+La selección de correcciones de cada fase queda pendiente de revisión.
+La auditoría aún requiere pruebas de reproducción y benchmarks comparables
+para confirmar los riesgos dependientes de Windows y las oportunidades de
+optimización. Se conservan los criterios de aceptación de las correcciones
+01 y 02.
+
+## Estado de implementación y validación posterior
+
+La suite Release se volvió a ejecutar después de los cambios de workspaces.
+La solución compiló con cero errores y cero advertencias y aprobaron 320 de
+320 pruebas: 69 Win32, 44 Workspaces, 183 Core y 24 App. Este resultado
+actualiza la ejecución anterior de 290 aprobadas y tres fallidas registrada
+arriba. La ejecución posterior incluye pruebas con nombres de pipe aislados.
+
+El árbol incorpora cambios para restaurar ventanas ocultadas por workspaces,
+validar su identidad y actualizar la interacción de Alt+Tab. También incorpora
+lecturas IPC acotadas, separación de suscripciones ociosas, cancelación de
+acciones pendientes y comprobaciones de sesión, además de ajustes del bridge.
+La validación en una sesión gráfica real de estas rutas sigue pendiente.
+
+Las herramientas incluyen validación del tag de release, localización del
+resumidor desde la instalación, instalación con staging y reversión, confianza
+de certificado explícita y cambios en identificación de procesos y señal de
+disponibilidad del benchmark. Se realizaron comprobaciones sintéticas de
+staging, reversión e identidad. La suite Pester 5 y la validación real del
+empaquetado MSIX siguen pendientes.
+
+En Core se añadieron controles para datos heredados JSON con raíz de tipo
+inesperado y fallos de escritura de logs. La revisión y corrección del resto de
+hallazgos de configuración, telemetría, notificaciones, red, scripts, TUI y
+catálogo continúa pendiente de acuerdo con el informe de auditoría.
+
+En una fase anterior, A05 estaba mitigado parcialmente mediante comprobaciones previas de ventanas
+bloqueadas y verificación posterior del estado de visibilidad. La restauración
+usa `ShowWindow` síncrono para completar el cambio antes de solicitar foco. Una
+ventana puede dejar de responder después de la comprobación y bloquear la
+operación. La geometría y el foco también conservan llamadas síncronas; se
+requieren revisión y pruebas adicionales. Permanecen pendientes
+las pruebas manuales en Windows 11 Pro y Windows 11 LTSC, incluyendo Alt+Tab,
+varios workspaces, monitores, ventanas especiales, recuperación de Explorer y
+cierre forzado controlado. Las oportunidades de rendimiento requieren el
+benchmark comparativo Release establecido antes de afirmar mejoras.
+
+### Validación posterior y pendientes de la auditoría
+
+La compilación Release posterior terminó con cero errores y cero advertencias.
+La suite .NET aprobó 326 de 326 pruebas: 189 Core, 69 Win32, 44 Workspaces y
+24 App. Este resultado actualiza los 320 casos de la ejecución anterior y no
+sustituye la validación gráfica real.
+
+Se incorporaron validaciones de tipos TOML escalares y valores numéricos
+finitos, aislamiento de la lectura IPC, tratamiento de fallos en la
+enumeración del catálogo, registro de errores y refresco del observador, y
+eliminación de iconos al retirar o expirar tarjetas de notificación. La ruta
+de `netsh.exe` usa el directorio de sistema y deja de redirigir salidas sin
+consumidor. Los cambios de scripts de bandeja y widgets incluyen límites y
+cancelación, y la cola del message loop limita el trabajo por despacho.
+
+Los siguientes puntos requieren trabajo adicional o validación:
+
+- A05. Las operaciones síncronas sobre ventanas ajenas pueden bloquearse si
+  el destino deja de responder tras la comprobación previa. La restauración
+  de ventanas durante el cierre requiere validación en una sesión gráfica.
+- A14. Verificar el cierre de procesos descendientes y los flujos heredados
+  bajo cancelación y tiempos agotados.
+- A23. Completar la validación de concurrencia entre procesos, cierre y cuota
+  de telemetría live.
+- A33. La activación empaquetada normal se ejecuta fuera del hilo de interfaz
+  y se limita a un hilo COM hasta que termine realmente, incluso después de un
+  timeout. Falta validar en Windows la activación y el tratamiento de errores.
+- Ejecutar las pruebas Pester 5 y validar el empaquetado e instalación MSIX.
+- Validar recuperación, workspaces, Alt+Tab, notificaciones, red y clientes
+  IPC en sesiones reales controladas de Windows 11 Pro y Windows 11 LTSC.
+- Obtener mediciones comparativas Release antes de afirmar mejoras de
+  rendimiento o adoptar optimizaciones propuestas en la auditoría.
+
+Los resultados indican el estado de las pruebas disponibles. Los demás
+hallazgos del informe mantienen su propio seguimiento hasta validar cada
+corrección y sus casos de fallo.
+
+Una compilación Release posterior incorporó A33 y terminó sin errores ni
+advertencias. La suite aprobó 327 de 327 pruebas: 189 Core, 70 Win32,
+44 Workspaces y 24 App. La nueva prueba cubre el límite de concurrencia ante
+una activación que permanece bloqueada. La validación con aplicaciones
+empaquetadas reales en Windows 11 Pro y LTSC permanece pendiente.
+
+Una compilación Release anterior terminó sin errores ni advertencias y la
+suite aprobó 339 de 339 pruebas: 196 Core, 75 Win32, 44 Workspaces y 24 App.
+Este resultado actualiza las ejecuciones anteriores.
+
+Se implementaron las correcciones A18, A20, A21 y A27, relativas al estado de
+la TUI, los iconos temporales, el resultado asíncrono de las operaciones de
+red y la validación de tipos de arreglos TOML. Las comprobaciones realizadas
+son automatizadas y no acreditan el comportamiento en una sesión gráfica.
+
+En ese momento continuaban pendientes A05, A14 y A23. El estado posterior se
+describe a continuación.
+
+### Cambios profundos y validación histórica
+
+En esa etapa, la compilación Release terminó con 0 errores y 0 advertencias. La suite aprobó
+351 de 351 pruebas: 200 Core, 77 Win32, 47 Workspaces y 27 App.
+Este resultado histórico queda sustituido por la validación de `01d460f`,
+con 609/609 pruebas .NET y 53/53 Pester.
+
+- A05 incorpora coordinación serializada de operaciones de ventanas, tratamiento
+  de operaciones pendientes y restauración durante el cierre. Las pruebas de
+  cierre cubren la restauración antes de detener el loop, la parada directa si
+  `TryPost` rechaza el encolado y el fallo de restauración. La validación de
+  foco, ventanas bloqueadas y recuperación en sesiones reales sigue pendiente.
+- A14 inicia scripts bajo un Job Object antes de reanudar el proceso. Una prueba
+  sintética comprueba la terminación de un descendiente después de finalizar su
+  padre. La compatibilidad con Jobs anidados requiere validación en los equipos
+  y sesiones objetivo.
+- A23 coordina las escrituras de telemetría entre procesos y comprueba la cuota
+  durante la sesión. Al alcanzarla se omiten nuevos eventos con aviso. Los
+  archivos existentes se conservan y la retención automática está deshabilitada,
+  por lo que `retention_days` requiere gestión manual. Los resumidores y el
+  exportador del benchmark admiten sesiones repartidas por archivo y seleccionan
+  registros mediante `RunId`. Una terminación abrupta puede dejar una línea
+  incompleta y el coste de la E/S requiere medición.
+
+En esa etapa quedaban pendientes las pruebas interactivas en Windows 11 Pro
+y LTSC, Pester 5, el empaquetado e instalación MSIX y los benchmarks
+comparativos en Release. Para el alcance actual de la aceptación diaria y
+sus excepciones, consultar la matriz A01–A16 al inicio del documento.
+
+### Plan de implementación de la revisión posterior
+
+El [plan de implementación de 0.9.0](01-plan-implementacion.md) recoge los
+ocho cambios propuestos para recuperación, workspaces, API local, TUI y
+telemetría. Incluye dependencias, archivos previstos y criterios de aceptación.
+Se implementaron los ocho puntos del plan y se añadieron regresiones para
+restauración fallida o tardía, publicación del estado confirmado, temas
+inválidos, orden y ráfagas de la TUI, y lectura y exportación de telemetría.
+La revisión realizada en esta edición es estática. No se ejecutaron código,
+compilaciones, pruebas, scripts ni acciones de sesión por indicación del
+usuario. Quedan pendientes la suite Release y Pester 5, el empaquetado MSIX,
+la validación interactiva en Windows 11 Pro y LTSC y las mediciones
+comparativas previstas en el plan. No se declara el cierre validado del hito
+ni una mejora de rendimiento medida.
+
+### Evidencia de orquestación del benchmark externo
+
+El [plan de orquestación](01-plan-orchestration.md) describe la validación
+de una captura individual, la comprobación de la telemetría live y la
+compatibilidad con el resumidor histórico.
+
+Se implementó la promoción posterior al cierre y a la validación de una
+captura única, con identidad Release y Git, inventarios live por streaming,
+evidencia de ciclo de vida y reemplazo atómico. El recolector directo conserva
+siempre `official=false`. El resumidor mantiene la matriz histórica y valida
+la nueva evidencia cuando está presente. Se añadieron regresiones estáticas
+con archivos temporales para inventarios, decisiones y fallos de reemplazo,
+y casos sintéticos de compatibilidad del resumidor.
+
+La revisión de esta entrega fue estática. No se ejecutaron scripts, pruebas,
+compilaciones ni sesiones por indicación del usuario. Quedan pendientes Pester,
+las pruebas del instrumental y la validación interactiva en Windows 11 Pro y
+LTSC con publicación Release. No se dispone de evidencia de rendimiento ni se
+declara la validación completa del benchmark.
+
+### Capturas de pantalla propias
+
+El [plan de capturas de 0.9.0](01-plan-capturas.md) propone Alt+S para
+seleccionar una región y Alt+Shift+S para capturar el escritorio completo.
+Incluye configuración, portapapeles, PNG y validación sin Explorer.
+La implementación y las pruebas automatizadas se describen a continuación.
+
+### Implementación de capturas
+
+Se incorporan las capturas de región y escritorio virtual, sus atajos y
+configuración TOML, la copia al portapapeles y la escritura de PNG sin Explorer.
+La selección utiliza superficies Win32 temporales sobre la instantánea original.
+La validación interactiva en Windows 11 Pro y LTSC, incluidas topologías y
+escalas distintas, permanece pendiente. También quedan pendientes las mediciones
+de latencia y recursos del plan.
+
+La compilación Release aislada terminó con cero errores y advertencias.
+La suite fuera del sandbox aprobó 436 de 436 pruebas, incluidas 35 App,
+239 Core, 94 Win32 y 68 Workspaces. En el sandbox las pruebas de App
+encontraron restricciones de named pipes y procesos. Las pruebas de capturas
+cubren geometría, configuración, propiedad del portapapeles, PNG decodificado
+y restauración de foco cuando la selección conserva el primer plano.
+No se ejecutaron capturas interactivas ni se modificó la sesión.
+
+### Cierre ordenado desde el dock
+
+La categoría Sesión incluye `exit-shell` con doble confirmación. Los perfiles
+anteriores reciben la acción en memoria cuando falta, sin modificar sus archivos.
+La acción comparte con Ctrl+C la restauración de ventanas y el cierre del loop.
+Si TenchyShell solicitó la salida de Explorer durante el arranque, recupera y
+verifica su escritorio y bandeja antes de cerrar. Si falla, cancela el cierre,
+reactiva las operaciones de workspace y registra el error. La acción no ejecuta
+`shutdown.exe` y no cambia la configuración de Winlogon.
+
+La suite Release fuera del sandbox aprobó 445 pruebas, 38 App, 244 Core,
+94 Win32 y 69 Workspaces. La ejecución dentro del sandbox había fallado en
+15 pruebas de App por restricciones de procesos y named pipes. Se añadieron
+regresiones de confirmación, perfiles anteriores, configuración TOML,
+recuperación y cancelación del cierre. Queda pendiente validar el cierre
+interactivo en Windows 11 Pro y LTSC, con y sin Explorer. No se inició una
+sesión gráfica ni se detuvieron procesos del usuario durante esta validación.
+
+### Supervisor independiente de sesión
+
+El [plan del supervisor](01-plan-supervisor.md) define el arranque previo a
+las mutaciones, la recuperación de cambios propios, la vigilancia del proceso
+y del loop, la gestión del atajo y la coordinación con el cierre de Windows.
+La propuesta está pendiente de implementación y validación.
+
+### Supervisor de sesión
+
+Se implementó el auxiliar del mismo ejecutable para el arranque interactivo,
+con canal privado, atajo de recuperación, observación del loop, gestión
+serializada de visibilidad y Explorer y recepción de mensajes de cierre de
+Windows. La máquina de estados y la propiedad de ventanas tienen pruebas sin UI.
+La implementación depende de evidencia observable de Win32 y conserva los
+límites descritos en el plan. Quedan pendientes la validación interactiva en
+Windows 11 Pro y LTSC, los escenarios de cierre y cancelación reales, la prueba
+de jobs restrictivos y las mediciones comparativas del protocolo 0.7.6.
+
+La revisión posterior separó la preparación de la sesión activa, preservó
+las obligaciones durante consultas de cierre pendientes y añadió plazos de
+escritura IPC, invalidación de identificadores retirados y comprobación de
+usuario, integridad y escritorio. Las ventanas modificadas externamente se
+conciliaron sin revertir cambios ajenos. La suite Release fuera del sandbox
+aprobó 465 pruebas, 45 App, 252 Core, 97 Win32 y 71 Workspaces. Las pruebas
+interactivas y las mediciones comparativas siguen pendientes.
+
+La pérdida de IPC actúa como barrera de mutaciones. El auxiliar drena sus
+operaciones y recupera antes de salir. El host verifica su terminación antes
+de cerrar y evita repetir una recuperación completada. Se invalidan solicitudes
+en cola de generaciones anteriores y se reconcilia la cancelación de cierre
+durante consultas de Windows. Suite Release fuera del sandbox aprobada con
+468 pruebas, 45 App, 255 Core, 97 Win32 y 71 Workspaces. Sigue pendiente la
+validación interactiva de estos escenarios.
+
+La revisión final añadió el reintento único tras completar un cierre previo
+fallido y conservó la generación de recepción en las operaciones encoladas.
+La suite Release aprobó 471 pruebas, 47 App, 256 Core, 97 Win32 y
+71 Workspaces. Las validaciones interactivas permanecen pendientes.
+
+La corrección del cierre libera el overlay sin publicar trabajo en un loop
+terminado. El supervisor solo omite la recuperación después de recibir la
+orden final de la generación de cierre vigente, emitida tras liberar el shell.
+Una desconexión anterior conserva la recuperación. Tras la orden final se
+espera la salida real del host sin bloquear los mensajes de Windows. La suite
+Release fuera del sandbox aprobó 479 pruebas, 47 App, 264 Core, 97 Win32 y
+71 Workspaces. La validación interactiva sigue pendiente.
+
+La reanudación tras una consulta de Windows conserva la intención de cierre
+hasta que ambos procesos puedan continuar. El supervisor avisa al host cuando
+se cancela la consulta y el host limita los reintentos. Si Windows rechaza
+WM_CLOSE se cancela la preparación y se reactivan los workspaces. La suite
+Release fuera del sandbox aprobó 482 pruebas, 49 App, 264 Core, 98 Win32 y
+71 Workspaces. Sigue pendiente la validación interactiva.
+
+El diagnóstico de visibilidad de workspaces identifica la etapa de rechazo
+local o del supervisor y, cuando está disponible, el código Win32. Los logs
+de esta ruta no incluyen títulos, clases, rutas, identificadores ni excepciones.
+Se mantienen las comprobaciones de identidad, propiedad y compensación.
+La causa de los rechazos observados sigue pendiente de una sesión real con
+esta instrumentación. La validación interactiva continúa pendiente.
+
+La corrección A04 distingue aplicaciones empaquetadas por el formato de su
+identificador de familia y aplicación. Los destinos físicos existentes conservan
+su lanzamiento de escritorio y los elementos virtuales sin destino válido se
+descartan. La activación COM conserva el HRESULT y comprueba el PID devuelto.
+Las pruebas cubren clasificación, destinos de escritorio y empaquetados,
+duplicados y resultados COM sin iniciar aplicaciones. La activación interactiva
+de aplicaciones MSIX en Windows 11 sigue pendiente.
+La suite Release aislada aprobó 511 pruebas, 65 App, 265 Core, 110 Win32 y
+71 Workspaces. Se usaron artefactos temporales porque la sesión existente
+mantenía abiertas las DLL de salida habituales.
+
+### Lanzamiento de Configuración desde el launcher
+
+El AUMID de Windows Settings se reconoce de forma exacta, sin distinguir
+mayúsculas, antes de iniciar la activación COM. Se solicita abrir `ms-settings:`
+mediante el protocolo registrado de Windows con ShellExecute, compartido con
+el centro de redes para sus URI permitidas. No se inicia Explorer explícitamente.
+La aceptación de la solicitud no confirma una ventana visible ni requiere PID.
+Un error se informa con su etapa y HRESULT, sin repetir la solicitud por COM.
+Las demás aplicaciones empaquetadas conservan su activación habitual. Las
+pruebas cubren selección, error, URI permitidas y ausencia de doble activación
+sin iniciar interfaces. Queda pendiente confirmar la apertura interactiva en
+Windows 11 LTSC y Pro.
+
+### Aviso de atajos al iniciar
+
+El arranque interactivo muestra una ventana nativa no modal con el resumen
+de los atajos opcionales rechazados. La ventana se puede cerrar con el botón,
+Escape o la X. Se conservan los logs y un fallo al crearla permite continuar
+la sesión. Los modos automatizados y las acciones CLI omiten la ventana.
+Si falla el registro del atajo obligatorio del supervisor, se liberan sus
+recursos y se informa el error antes de terminar con código no cero.
+Las pruebas cubren agregación, modos, orden de limpieza y distribución de
+controles según DPI. La validación interactiva en Windows sigue pendiente.
+
+### Retirada del centro de notificaciones
+
+Se retiraron el centro, el bridge y el emisor de pruebas, junto con su configuración activa, métricas y documentación de uso. Los perfiles existentes conservan su tabla heredada y el lector la ignora. Se mantienen los avisos generales y los eventos de sesión del supervisor.
+
+### Interceptación opcional de hotkeys en conflicto
+
+La opción `[hotkeys].override_conflicts` está deshabilitada por defecto.
+Tras un error 1409 de `RegisterHotKey`, las acciones opcionales seguras pueden
+usar un hook independiente del selector Alt+Tab. La recuperación sigue
+requiriendo registro efectivo. Se preservan los modificadores y se excluyen
+AltGr y eventos inyectados. No se registran teclas ni se reinyectan eventos.
+Windows puede mostrar Inicio al soltar Win si no recibe la tecla principal.
+Queda pendiente validar el comportamiento interactivo en Windows 11 Pro y LTSC.

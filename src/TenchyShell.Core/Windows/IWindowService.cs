@@ -2,6 +2,7 @@ namespace TenchyShell.Core.Windows;
 
 public interface IWindowService
 {
+    WindowOperationResult ExecuteForCapturedWindow(IntPtr handle, uint processId, Func<WindowOperationResult> operation) => operation();
     WindowCloseResult CloseActiveWindow();
 
     WindowOperationResult MoveActiveWindow(int deltaX, int deltaY);
