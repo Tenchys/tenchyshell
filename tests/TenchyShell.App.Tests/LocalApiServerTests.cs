@@ -208,8 +208,7 @@ public sealed class LocalApiServerTests
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(5000);
         using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
-        await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-        await writer.WriteLineAsync("{\"version\":1,\"id\":\"invalid\",\"type\":\"subscribe\",\"topics\":[]}");
+        await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"version\":1,\"id\":\"invalid\",\"type\":\"subscribe\",\"topics\":[]}\n"));
         Assert.Contains("invalid_request", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Contains("\"timeout\"", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds + 5000)));
         Assert.Null(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(LocalApiDefaults.OperationTimeoutMilliseconds + 5000)));
