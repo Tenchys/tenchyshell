@@ -109,9 +109,10 @@ function Assert-RecoveryEvidence {
     $allowed = @('.github/workflows/release.yml', 'scripts/resolve-release.ps1', 'tests/Resolve-Release.Tests.ps1',
         'docs/OPERATIONS.md', 'docs/INSTALLATION.md', 'tests/TenchyShell.App.Tests/SystemTrayScriptRunnerTests.cs',
         'tests/TenchyShell.App.Tests/LocalApiServerTests.cs',
-        'src/TenchyShell.Core/Diagnostics/LiveBenchmarkRecorder.cs', 'tests/TenchyShell.Core.Tests/LiveBenchmarkRecorderConcurrencyTests.cs')
+        'src/TenchyShell.Core/Diagnostics/LiveBenchmarkRecorder.cs', 'tests/TenchyShell.Core.Tests/LiveBenchmarkRecorderConcurrencyTests.cs',
+        'src/TenchyShell.App/SystemTrayScriptRunner.cs')
     if ($ChangedFiles.Count -eq 0 -or @($ChangedFiles | Where-Object { $_ -cnotin $allowed }).Count -ne 0) {
-        throw 'La recuperación solo admite los archivos autorizados de release, pruebas y recorder.'
+        throw 'La recuperación solo admite los archivos autorizados de release, pruebas, recorder y ejecutor de bandeja.'
     }
 }
 

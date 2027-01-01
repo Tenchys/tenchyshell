@@ -49,7 +49,8 @@ Describe 'Release recovery evidence' {
     It 'accepts an eligible failed promotion and infrastructure-only correction' {
         $evidence = New-RecoveryEvidence
         $evidence.ChangedFiles += @('tests/TenchyShell.App.Tests/SystemTrayScriptRunnerTests.cs', 'tests/TenchyShell.App.Tests/LocalApiServerTests.cs',
-            'src/TenchyShell.Core/Diagnostics/LiveBenchmarkRecorder.cs', 'tests/TenchyShell.Core.Tests/LiveBenchmarkRecorderConcurrencyTests.cs')
+            'src/TenchyShell.Core/Diagnostics/LiveBenchmarkRecorder.cs', 'tests/TenchyShell.Core.Tests/LiveBenchmarkRecorderConcurrencyTests.cs',
+            'src/TenchyShell.App/SystemTrayScriptRunner.cs')
         { Assert-RecoveryEvidence @evidence } | Should -Not -Throw
     }
 
@@ -109,6 +110,8 @@ Describe 'Release recovery evidence' {
         $evidence.ChangedFiles = @('tests/TenchyShell.App.Tests/OtherTests.cs')
         { Assert-RecoveryEvidence @evidence } | Should -Throw
         $evidence.ChangedFiles = @('src/TenchyShell.Core/Diagnostics/OtherRecorder.cs')
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence.ChangedFiles = @('src/TenchyShell.App/OtherRunner.cs')
         { Assert-RecoveryEvidence @evidence } | Should -Throw
         $evidence.ChangedFiles = @()
         { Assert-RecoveryEvidence @evidence } | Should -Throw

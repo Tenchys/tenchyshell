@@ -28,6 +28,7 @@ Los PR hacia `testing` y `master` ejecutan la compilación y las pruebas Release
 en Windows, incluidos los scripts Pester. Los jobs de publicación no se ejecutan
 en PR. La recuperación de 0.9.0 admite también cambios en las pruebas específicas
 de bandeja y API local, el recorder de benchmark live y su prueba de concurrencia.
+También se admite el ejecutor de scripts de bandeja.
 La lista de archivos permitidos permanece cerrada en `resolve-release.ps1`.
 
 ## Sesión normal y recuperación

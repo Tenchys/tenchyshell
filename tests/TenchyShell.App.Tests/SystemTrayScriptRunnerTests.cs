@@ -30,15 +30,46 @@ public sealed class SystemTrayScriptRunnerTests
     [Fact]
     public async Task RunAsyncCancelsAndReturnsWithoutWaitingForTheChildCommand()
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        using var cancellation = new CancellationTokenSource();
+        var markerName = Guid.NewGuid().ToString("N") + ".started";
+        var marker = Path.Combine(Environment.CurrentDirectory, markerName);
         var startedAt = DateTimeOffset.UtcNow;
+        Task<SystemTrayScriptOutputResult>? running = null;
+        try
+        {
+            running = RunCommandAsync($"echo started > {markerName} & ping -n 30 127.0.0.1 > nul", cancellation.Token, 30000);
+            while (!File.Exists(marker) && !running.IsCompleted && DateTimeOffset.UtcNow - startedAt < TimeSpan.FromSeconds(3))
+                await Task.Delay(10);
+            Assert.True(File.Exists(marker), "El proceso no inició antes de cancelar.");
+            cancellation.Cancel();
+            var result = await running;
 
-        var result = await RunCommandAsync("ping -n 30 127.0.0.1 > nul", cancellation.Token);
+            Assert.False(result.Succeeded);
+            Assert.Contains("cancelado", result.Error, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(SystemTrayScriptExecutionOutcome.Cancelled, result.Outcome);
+            Assert.True(DateTimeOffset.UtcNow - startedAt < TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            if (running is not null) await running;
+            File.Delete(marker);
+        }
+    }
 
-        Assert.False(result.Succeeded);
-        Assert.Contains("cancelado", result.Error, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(SystemTrayScriptExecutionOutcome.Cancelled, result.Outcome);
-        Assert.True(DateTimeOffset.UtcNow - startedAt < TimeSpan.FromSeconds(5));
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationOriginRemainsFirstDuringCleanup(bool callerFirst)
+    {
+        using var gate = new SystemTrayScriptRunner.CancellationGate();
+        var first = callerFirst ? SystemTrayScriptRunner.CancellationOrigin.Caller : SystemTrayScriptRunner.CancellationOrigin.Timeout;
+        var second = callerFirst ? SystemTrayScriptRunner.CancellationOrigin.Timeout : SystemTrayScriptRunner.CancellationOrigin.Caller;
+        gate.Cancel(first);
+        await Task.Yield(); // Simulate cleanup before the second cancellation arrives.
+        gate.Cancel(second);
+        Assert.True(gate.Token.IsCancellationRequested);
+        Assert.Equal(first, gate.Origin);
     }
 
     [Fact]
