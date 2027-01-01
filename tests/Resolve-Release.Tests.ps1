@@ -13,6 +13,129 @@ BeforeAll {
     }
 }
 
+Describe 'Release recovery evidence' {
+    BeforeAll {
+        function New-RecoveryEvidence {
+            $original = 'a' * 40
+            $head = 'b' * 40
+            $originalPr = New-ReleasePullRequest
+            $currentPr = New-ReleasePullRequest
+            $currentPr.merge_commit_sha = $head
+            @{
+                ApprovedSha = $head
+                Head = $head
+                Master = $head
+                RepositoryId = '42'
+                FailedRunId = '123'
+                CurrentRun = @{
+                    repository = @{ id = 42 }; head_repository = @{ id = 42 }
+                    path = '.github/workflows/release.yml'; workflow_id = 55
+                    event = 'workflow_dispatch'; head_branch = 'master'; head_sha = $head; run_attempt = 1
+                }
+                FailedRun = @{
+                    id = 123; repository = @{ id = 42 }; head_repository = @{ id = 42 }
+                    path = '.github/workflows/release.yml'; workflow_id = 55
+                    event = 'push'; head_branch = 'master'; head_sha = $original
+                    status = 'completed'; conclusion = 'failure'
+                }
+                Version = '0.9.0'; OriginalVersion = '0.9.0'
+                IsAncestor = $true; OriginalVersionChanged = $true
+                OriginalPr = $originalPr; CurrentPr = $currentPr
+                ChangedFiles = @('.github/workflows/release.yml', 'scripts/resolve-release.ps1')
+            }
+        }
+    }
+
+    It 'accepts an eligible failed promotion and infrastructure-only correction' {
+        $evidence = New-RecoveryEvidence
+        { Assert-RecoveryEvidence @evidence } | Should -Not -Throw
+    }
+
+    It 'rejects stale, abbreviated or unrelated commits' {
+        $evidence = New-RecoveryEvidence
+        $evidence.ApprovedSha = 'b' * 8
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.Master = 'c' * 40
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.IsAncestor = $false
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.CurrentRun.run_attempt = 2
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+    }
+
+    It 'rejects runs from other repositories, workflows, events or outcomes' {
+        foreach ($property in @('repository', 'head_repository')) {
+            $evidence = New-RecoveryEvidence
+            $evidence.FailedRun[$property] = @{ id = 99 }
+            { Assert-RecoveryEvidence @evidence } | Should -Throw
+        }
+        foreach ($change in @(
+            @{ key = 'workflow_id'; value = 56 }, @{ key = 'path'; value = '.github/workflows/other.yml' },
+            @{ key = 'event'; value = 'workflow_dispatch' }, @{ key = 'head_branch'; value = 'testing' },
+            @{ key = 'status'; value = 'in_progress' }, @{ key = 'conclusion'; value = 'cancelled' },
+            @{ key = 'id'; value = 124 }
+        )) {
+            $evidence = New-RecoveryEvidence
+            $evidence.FailedRun[$change.key] = $change.value
+            { Assert-RecoveryEvidence @evidence } | Should -Throw
+        }
+    }
+
+    It 'rejects unrelated promotions, version changes and application changes' {
+        $evidence = New-RecoveryEvidence
+        $evidence.CurrentPr.head.ref = 'feature'
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.OriginalPr.base.repo.id = 99
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.OriginalVersion = '0.9.1'
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.OriginalVersionChanged = $false
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence = New-RecoveryEvidence
+        $evidence.ChangedFiles = @('src/TenchyShell.Core/ProductInfo.cs')
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+        $evidence.ChangedFiles = @()
+        { Assert-RecoveryEvidence @evidence } | Should -Throw
+    }
+}
+
+Describe 'Recovery remote resources' {
+    BeforeEach {
+        Mock Invoke-RestMethod {
+            $errorResponse = [System.Exception]::new('not found')
+            $errorResponse | Add-Member -NotePropertyName Response -NotePropertyValue @{ StatusCode = 404 }
+            throw $errorResponse
+        }
+        Mock Get-GitHubJson { return ,@() }
+    }
+
+    It 'accepts a missing tag and release' {
+        { Assert-RecoveryResourcesAbsent 'v0.9.0' } | Should -Not -Throw
+    }
+
+    It 'rejects existing tags and unexpected API errors' {
+        Mock Invoke-RestMethod { return @{ ref = 'refs/tags/v0.9.0' } }
+        { Assert-RecoveryResourcesAbsent 'v0.9.0' } | Should -Throw
+        Mock Invoke-RestMethod {
+            $errorResponse = [System.Exception]::new('denied')
+            $errorResponse | Add-Member -NotePropertyName Response -NotePropertyValue @{ StatusCode = 403 }
+            throw $errorResponse
+        }
+        { Assert-RecoveryResourcesAbsent 'v0.9.0' } | Should -Throw
+    }
+
+    It 'rejects existing releases including drafts' {
+        Mock Get-GitHubJson { return ,@(@{ tag_name = 'v0.9.0'; draft = $true }) }
+        { Assert-RecoveryResourcesAbsent 'v0.9.0' } | Should -Throw
+    }
+}
+
 Describe 'ProductInfo.Version for release' {
     It 'accepts a single valid version' {
         Get-ProductVersion 'public const string Version = "0.9.1";' | Should -Be '0.9.1'
