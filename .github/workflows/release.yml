@@ -67,6 +67,16 @@ jobs:
       - shell: pwsh
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') build TenchyShell.slnx --configuration Release --no-restore'
       - shell: pwsh
+        run: |
+          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+          try {
+            $ownerEqualsUser = $null -ne $identity.Owner -and $identity.Owner.Equals($identity.User)
+            $sessionIsZero = [System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0
+            Write-Host "OwnerEqualsUser=$ownerEqualsUser SessionIsZero=$sessionIsZero"
+          } finally { $identity.Dispose() }
+      - shell: pwsh
+        env:
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
       - shell: pwsh
         run: |
@@ -159,6 +169,8 @@ jobs:
       - shell: pwsh
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') build TenchyShell.slnx --configuration Release --no-restore'
       - shell: pwsh
+        env:
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
       - shell: pwsh
         run: |
