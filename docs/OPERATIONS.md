@@ -1,5 +1,29 @@
 # Operación segura
 
+## Recuperación de un release 0.9.0 fallido
+
+Si el push de promoción a `master` falló antes de crear el tag o el release,
+integra la corrección de infraestructura mediante otro PR de `testing` a
+`master`. Comprueba el SHA actual de `master` y el ID del run fallido. Inicia un
+run nuevo del workflow **Release** sobre `master` con `release_mode=recovery`,
+`approved_sha` igual al SHA completo de `master` y `failed_run_id` igual al ID
+del push fallido. Por ejemplo, tras sustituir los valores:
+
+```powershell
+gh workflow run release.yml --ref master -f release_mode=recovery -f approved_sha=SHA_COMPLETO -f failed_run_id=ID_DEL_RUN
+```
+
+La recuperación está limitada a 0.9.0. Se comprueban el repositorio y workflow
+del run fallido, los PR de promoción, la ascendencia y que las diferencias sean
+solo de infraestructura de release. Si existen el tag o el release, se aborta.
+El job `publish` requiere la aprobación del entorno `release` en el primer intento
+del run. Tras la aprobación se comprueban de nuevo `master` y la ausencia de
+recursos antes de crear el tag. Se conservan las verificaciones de procedencia,
+hashes y assets. Si el estado remoto cambia o queda un borrador tras un fallo,
+inspecciónalo antes de iniciar otra operación. El flujo no sobrescribe tags ni
+releases existentes. La publicación manual desde un tag sigue usando
+`release_mode=tag` y el SHA de ese tag, sin `failed_run_id`.
+
 ## Sesión normal y recuperación
 
 Ejecuta TenchyShell primero con Explorer disponible. El hotkey `recovery`

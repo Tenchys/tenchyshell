@@ -4,8 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       approved_sha:
-        description: "SHA completo del commit aprobado; ejecutar sobre el tag de versión"
+        description: "SHA completo del commit aprobado"
         required: true
+        type: string
+      release_mode:
+        description: "Publicación desde tag o recuperación de un push fallido"
+        required: true
+        default: tag
+        type: choice
+        options:
+          - tag
+          - recovery
+      failed_run_id:
+        description: "ID del run push fallido, solo para recovery"
+        required: false
         type: string
   push:
     branches:
@@ -22,6 +34,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       enabled: ${{ steps.resolve.outputs.enabled }}
       mode: ${{ steps.resolve.outputs.mode }}
@@ -38,6 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVED_SHA: ${{ inputs.approved_sha }}
+          REQUESTED_MODE: ${{ inputs.release_mode }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
         run: ./scripts/resolve-release.ps1
 
   build:
@@ -79,16 +94,23 @@ jobs:
       - shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:DOTNET_INSTALL_DIR)) { throw 'Falta DOTNET_INSTALL_DIR.' }
           $expected = Join-Path $env:DOTNET_INSTALL_DIR 'dotnet.exe'
-          $resolved = (Get-Command dotnet -CommandType Application).Source
-          if ($resolved -ine $expected) { throw "dotnet no se resolvió desde el directorio aislado." }
-          $version = dotnet --version
+          if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) { throw 'No se encontró el SDK aislado.' }
+          $dotnet = (Resolve-Path -LiteralPath $expected).Path
+          $sdkDirectory = Split-Path -Parent $dotnet
+          $env:PATH = "$sdkDirectory;$env:PATH"
+          $sdkDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $version = & $dotnet --version
           if ($LASTEXITCODE -ne 0 -or $version -cne '10.0.405') {
             throw "El SDK seleccionado no es 10.0.405."
           }
-      - run: dotnet restore TenchyShell.slnx
-      - run: dotnet build TenchyShell.slnx --configuration Release --no-restore
-      - run: dotnet test TenchyShell.slnx --configuration Release --no-build
+      - shell: pwsh
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') restore TenchyShell.slnx'
+      - shell: pwsh
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') build TenchyShell.slnx --configuration Release --no-restore'
+      - shell: pwsh
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
       - shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -161,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   attest:
-    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual'
+    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery'
     needs: [resolve, build]
     runs-on: windows-latest
     permissions:
@@ -181,7 +203,7 @@ jobs:
           subject-path: ${{ runner.temp }}/release-bundle/Install-TenchyShell.ps1
 
   publish:
-    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual'
+    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery'
     needs: [resolve, build, attest]
     concurrency:
       group: release-${{ needs.resolve.outputs.tag }}
@@ -192,7 +214,14 @@ jobs:
       contents: write
       attestations: read
       actions: read
+      pull-requests: read
     steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        if: needs.resolve.outputs.mode == 'recovery'
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-bundle
@@ -204,6 +233,8 @@ jobs:
           APPROVED_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_MODE: ${{ needs.resolve.outputs.mode }}
           SOURCE_REF: ${{ needs.resolve.outputs.source_ref }}
+          REQUESTED_MODE: ${{ inputs.release_mode }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
         run: |
           $ErrorActionPreference = 'Stop'
           # The environment must have real required reviewers configured.
@@ -237,8 +268,9 @@ jobs:
             throw 'No consta una aprobación humana del entorno release para este run.'
           }
           if (($env:RELEASE_MODE -eq 'automatic' -and $env:SOURCE_REF -cne 'refs/heads/master') -or
+              ($env:RELEASE_MODE -eq 'recovery' -and $env:SOURCE_REF -cne 'refs/heads/master') -or
               ($env:RELEASE_MODE -eq 'manual' -and $env:SOURCE_REF -cne "refs/tags/$($env:RELEASE_TAG)") -or
-              $env:RELEASE_MODE -notin @('automatic', 'manual')) {
+              $env:RELEASE_MODE -notin @('automatic', 'manual', 'recovery')) {
             throw 'La referencia de procedencia no es válida.'
           }
           $bundle = Join-Path $env:RUNNER_TEMP 'release-bundle'
@@ -300,7 +332,10 @@ jobs:
           }
           $remoteCommit = Get-TagCommit
           if ($null -eq $remoteCommit) {
-            if ($env:RELEASE_MODE -ne 'automatic') { throw 'El tag manual ya no existe.' }
+            if ($env:RELEASE_MODE -eq 'recovery') {
+              # Revalidar después de aprobar el entorno y antes de crear el tag.
+              ./scripts/resolve-release.ps1 -ValidateRecoveryPublication
+            } elseif ($env:RELEASE_MODE -ne 'automatic') { throw 'El tag manual ya no existe.' }
             try {
               $body = @{ ref = "refs/tags/$($env:RELEASE_TAG)"; sha = $env:APPROVED_SHA } | ConvertTo-Json
               Invoke-RestMethod -Method Post -Uri "$api/git/refs" -Headers $headers -Body $body -ContentType 'application/json' | Out-Null
@@ -308,6 +343,8 @@ jobs:
               throw "No se pudo crear el tag sin sobrescritura. Comprueba el estado remoto antes de reintentar. $($_.Exception.Message)"
             }
             $remoteCommit = Get-TagCommit
+          } elseif ($env:RELEASE_MODE -eq 'recovery') {
+            throw 'El tag ya existe. La recuperación no modifica tags existentes.'
           }
           if ($remoteCommit -cne $env:APPROVED_SHA) {
             throw 'El tag remoto no apunta al SHA aprobado. No se modifica.'
@@ -384,6 +421,13 @@ jobs:
           }
           if ((Get-TagCommit) -cne $env:APPROVED_SHA) {
             throw 'El tag cambió durante la carga. El borrador queda sin publicar.'
+          }
+          if ($env:RELEASE_MODE -eq 'recovery') {
+            $master = Invoke-RestMethod -Uri "$api/git/ref/heads/master" -Headers $headers
+            if ($master.ref -cne 'refs/heads/master' -or $master.object.type -cne 'commit' -or
+                $master.object.sha -cne $env:APPROVED_SHA) {
+              throw 'Master cambió durante la carga. El borrador queda sin publicar.'
+            }
           }
           $body = @{ draft = $false } | ConvertTo-Json
           $published = Invoke-RestMethod -Method Patch -Uri "$api/releases/$draftId" -Headers $headers `
