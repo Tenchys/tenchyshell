@@ -1,5 +1,10 @@
 # TenchyShell
 
+> **Aviso sobre el desarrollo**
+> TenchyShell se desarrolla con asistencia de inteligencia artificial. Revisa el
+> código y la documentación y decide si deseas instalarlo en tu equipo. La
+> validación interactiva de 0.9.0 sigue pendiente.
+
 Shell modular para Windows 11, orientado al teclado. Reúne el lanzamiento de aplicaciones, los espacios de trabajo y la gestión de ventanas en una sesión ligera. DWM y las aplicaciones Win32 siguen a cargo de Windows. El proyecto conserva una vía explícita para recuperar Explorer.
 
 ## Estado de 0.9.0
@@ -50,11 +55,13 @@ Comprueba las dependencias antes de iniciar la sesión normal:
 
 El instalador crea `%USERPROFILE%\.config\tenchyshell\config.toml` si no existe. Un TOML pasado como argumento tiene prioridad. `--check` informa dependencias faltantes sin registrar hotkeys y devuelve código 2 si falta alguna.
 
-Los valores incorporados usan Windows Terminal (`wt.exe`), Arke (`%ProgramFiles%/Arke/arke.exe`) y `msedge.exe`. El [TOML de ejemplo](config/TenchyShell.example.toml) configura `explorer.exe` como gestor de archivos y usa atajos alternativos para evitar conflictos. Revisa el TOML instalado y ajusta `[file_manager]`, `[terminal]` y `[applications]` a tus programas. Yazi puede configurarse mediante el terminal con `use_terminal = true`. Reinicia TenchyShell para aplicar cambios.
+Los valores incorporados usan Windows Terminal (`wt.exe`), Arke (`%ProgramFiles%/Arke/arke.exe`) y `msedge.exe`. El instalador copia el [TOML de ejemplo](config/TenchyShell.example.toml) si todavía no existe una configuración de usuario. Ese perfil usa `explorer.exe` como gestor de archivos y atajos alternativos para varias acciones. Revisa el TOML instalado y ajusta `[file_manager]`, `[terminal]` y `[applications]` a tus programas. Para usar Arke directamente, configura su ruta y `use_terminal = false`. Yazi puede configurarse mediante el terminal con `use_terminal = true`. Reinicia TenchyShell para aplicar cambios.
 
 ## Atajos
 
-Estos son los atajos incorporados. El perfil de ejemplo modifica algunos.
+Estos son los atajos incorporados. El perfil de ejemplo cambia terminal, archivos,
+navegador y cierre de ventana a `Ctrl+Alt+Enter`, `Ctrl+Alt+E`, `Ctrl+Alt+B` y
+`Ctrl+Alt+Q`, respectivamente.
 Consulta `[hotkeys]` y sus subsecciones para los atajos principales, y
 `[status_panel]`, `[window_switcher]`, `[system_tray]` y `[screenshots]` para los
 del panel, selector, bandeja y capturas.
@@ -88,7 +95,46 @@ Prueba `--without-explorer` solo en una VM o con un usuario secundario, después
 
 Las ventanas elevadas, protegidas, UWP/WinUI, juegos y ventanas siempre visibles pueden rechazar movimiento, foco u ocultación. Las diferencias de integridad y UIPI pueden limitar operaciones; un error `Win32=5` indica acceso denegado. Mantén el shell con permisos normales y evita elevar aplicaciones cuando sea posible. No se garantiza la gestión de todas las ventanas ni la captura automática de iconos privados de Explorer.
 
+Elevar TenchyShell amplía los privilegios de los procesos que pueda lanzar y
+aumenta el impacto de una configuración o script inseguro. Ejecútalo como usuario
+normal. Si una aplicación necesita elevación, algunas operaciones sobre su ventana
+pueden seguir limitadas por Windows.
+
 Los logs se guardan en `%LOCALAPPDATA%\TenchyShell\logs\`. La telemetría opt-in puede contener títulos y comandos según el perfil. Revisa los datos antes de compartirlos.
+
+## Flujo de ramas y promoción
+
+Las ramas de trabajo siguen la convención `feature/<descripcion>` y se integran
+mediante un pull request a `testing`. Tras validar los cambios en `testing`,
+abre otro pull request de `testing` a `master` para promoverlos. Evita abrir
+pull requests de ramas de trabajo directamente a `master`.
+
+Para iniciar una tarea desde una copia actualizada de `testing`:
+
+```powershell
+git fetch origin
+git switch -c feature/mi-cambio origin/testing
+# Realiza los cambios y crea los commits correspondientes.
+git push -u origin feature/mi-cambio
+gh pr create --base testing --head feature/mi-cambio
+```
+
+Una vez integrado y validado el cambio en `testing`, crea el pull request de
+promoción desde el mismo repositorio:
+
+```powershell
+git fetch origin
+gh pr create --base master --head testing
+```
+
+El workflow `promotion-source-testing` comprueba que un pull request dirigido a
+`master` provenga de `testing` del mismo repositorio. El resultado del check se
+asocia al SHA evaluado por GitHub. Para exigirlo al integrar, configura la
+protección de `master` para requerir el check correspondiente. Los checks pueden
+compartirse entre pull requests con el mismo SHA, y el workflow puede cambiar
+en un pull request. Por ello, este check por sí solo no garantiza el origen
+frente a cambios deliberados o reutilización de un SHA. Revisa también la
+rama de origen y los cambios del workflow antes de integrar.
 
 ## Compilar desde el código fuente
 
@@ -115,6 +161,12 @@ Las pruebas del instalador requieren Pester 5 o posterior. La publicación queda
 - [Operación segura](docs/OPERATIONS.md) · [Pruebas manuales](docs/MANUAL_TESTING.md)
 - [Arquitectura](docs/ARCHITECTURE.md) · [Desarrollo](docs/DEVELOPMENT.md)
 - [Rendimiento](docs/PERFORMANCE.md) · [Índice de documentación](docs/README.md)
+
+### Asistentes de IA
+
+La [guía para asistentes de IA](docs/AI_GUIDE.md) reúne un prompt práctico,
+rutas, configuración segura, diagnóstico y recuperación. Revisa y redacta los
+datos sensibles antes de compartir archivos o logs con un asistente.
 
 ## Licencia
 

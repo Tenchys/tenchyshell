@@ -189,7 +189,7 @@ internal sealed class SupervisorClient : IDisposable
             UseShellExecute = false, CreateNoWindow = true
         };
         if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(Program).Assembly.Location);
+            start.ArgumentList.Add(Path.GetFullPath(Environment.GetCommandLineArgs()[0]));
         start.ArgumentList.Add("--session-supervisor");
         start.Environment["TENCHY_SUPERVISOR_PIPE"] = name;
         start.Environment["TENCHY_SUPERVISOR_HOST"] = current.Id.ToString();

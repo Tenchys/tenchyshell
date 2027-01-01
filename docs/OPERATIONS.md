@@ -4,9 +4,19 @@
 
 Ejecuta TenchyShell primero con Explorer disponible. El hotkey `recovery`
 inicia `explorer.exe` explícitamente si necesitas recuperar su superficie;
-TenchyShell no lo usa como dependencia normal.
+la candidata de uso diario mantiene Explorer disponible. El perfil normal de
+ejemplo también lo configura como gestor de archivos. Puedes elegir otro gestor
+en `[file_manager]`.
 
 Eventos y excepciones quedan en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log`.
+
+La candidata 0.9.0 de uso diario se limita a Windows 11 LTSC con un monitor y
+Explorer disponible. Ejecuta TenchyShell como usuario normal. Las diferencias de
+integridad entre procesos y UIPI pueden limitar el foco, movimiento u ocultación
+de ventanas elevadas. `Win32=5` significa acceso denegado y no demuestra por sí
+solo que UIPI sea la causa. Elevar el shell aumenta los privilegios de los procesos
+que lance y el impacto de scripts o comandos inseguros. Si es posible, vuelve a
+abrir la aplicación afectada sin elevación.
 
 ## Prueba sin Explorer
 

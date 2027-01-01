@@ -1,7 +1,8 @@
 # API local de TenchyShell para YASB
 
-La API está deshabilitada por defecto. Para activarla, añade `[api]` al TOML y
-reinicia TenchyShell:
+La API está deshabilitada en los valores incorporados. El perfil de ejemplo
+incluido en el instalador la habilita. Revisa `[api].enabled` en tu TOML y
+reinicia TenchyShell después de cambiarlo. Para activarla:
 
 ```toml
 [api]

@@ -1,14 +1,15 @@
 Describe "Install-TenchyShell.ps1" {
     BeforeEach {
         $installer = Join-Path $PSScriptRoot "..\\scripts\\Install-TenchyShell.ps1"
-        $release = Join-Path $TestDrive ([Guid]::NewGuid().ToString("N"))
+        $caseId = [Guid]::NewGuid().ToString("N")
+        $release = Join-Path $TestDrive $caseId
         $scripts = Join-Path $release "scripts"
         New-Item -ItemType Directory -Path $scripts -Force | Out-Null
         New-Item -ItemType File -Path (Join-Path $release "TenchyShell.exe") | Out-Null
         Set-Content -LiteralPath (Join-Path $release "TenchyShell.example.toml") -Value "[applications]`nbrowser = 'msedge.exe'" -Encoding utf8
         Set-Content -LiteralPath (Join-Path $scripts "mouse-battery.example.ps1") -Value "Write-Output 'example'" -Encoding utf8
-        $installDirectory = Join-Path $TestDrive "installed"
-        $userConfig = Join-Path $TestDrive ".config\\tenchyshell\\config.toml"
+        $installDirectory = Join-Path $TestDrive "installed-$caseId"
+        $userConfig = Join-Path $TestDrive ".config\\tenchyshell\\$caseId\\config.toml"
     }
 
     Context "Arke dependency detection" {
@@ -122,10 +123,93 @@ Describe "Install-TenchyShell.ps1" {
         Test-Path -LiteralPath (Join-Path $installDirectory "TenchyShell.exe") | Should -BeTrue
     }
 
+    It "rejects repository and tag values that could alter the download URL" {
+        Mock Invoke-WebRequest { throw "Unexpected network request" }
+        foreach ($repository in @("owner/repo?x", "owner/repo#x", "owner/%2e%2e", "owner/..", "owner/repo@other", "owner/repo/extra")) {
+            { & $installer -ReleaseTag "v0.9.0" -Repository $repository -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+                Should -Throw "*Repository*"
+        }
+        foreach ($tag in @("v0.9.0?x", "v0.9.0#x", "v0.9.0/other", "v0.9.0%2fother", "..", "v0.9.0`n")) {
+            { & $installer -ReleaseTag $tag -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+                Should -Throw "*ReleaseTag*"
+        }
+        Assert-MockCalled Invoke-WebRequest -Times 0 -Exactly
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+    }
+
+    It "respects an explicitly supplied release checksum" {
+        $archive = Join-Path $release "release.zip"
+        Compress-Archive -Path (Join-Path $release "*") -DestinationPath $archive
+        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        Mock Invoke-WebRequest {
+            param($Uri, $OutFile)
+            if ($Uri.AbsoluteUri.EndsWith(".sha256")) {
+                Set-Content -LiteralPath $OutFile -Value $hash -NoNewline -WhatIf:$false
+            } else {
+                Copy-Item -LiteralPath $archive -Destination $OutFile -WhatIf:$false
+            }
+        }
+        { & $installer -ReleaseTag "v0.9.0" -ExpectedSha256 ("0" * 64) -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+            Should -Throw "*no coincide con -ExpectedSha256*"
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+
+        & $installer -ReleaseTag "v0.9.0" -ExpectedSha256 $hash.ToLowerInvariant() -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig
+        Test-Path -LiteralPath (Join-Path $installDirectory "TenchyShell.exe") | Should -BeTrue
+    }
+
+    It "rejects a modified ZIP even when the published checksum matches the pin" {
+        $archive = Join-Path $release "release.zip"
+        Compress-Archive -Path (Join-Path $release "*") -DestinationPath $archive
+        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        [IO.File]::AppendAllText($archive, "modified")
+        Mock Invoke-WebRequest {
+            param($Uri, $OutFile)
+            if ($Uri.AbsoluteUri.EndsWith(".sha256")) {
+                Set-Content -LiteralPath $OutFile -Value $hash -NoNewline -WhatIf:$false
+            } else {
+                Copy-Item -LiteralPath $archive -Destination $OutFile -WhatIf:$false
+            }
+        }
+
+        { & $installer -ReleaseTag "v0.9.0" -ExpectedSha256 $hash -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+            Should -Throw "*checksum del ZIP no coincide*"
+        Assert-MockCalled Invoke-WebRequest -Times 2 -Exactly
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+        Test-Path -LiteralPath $userConfig | Should -BeFalse
+    }
+
+    It "does not download the ZIP when the published checksum differs from the pin" {
+        Mock Invoke-WebRequest {
+            param($Uri, $OutFile)
+            if (-not $Uri.AbsoluteUri.EndsWith(".sha256")) { throw "Unexpected ZIP download" }
+            Set-Content -LiteralPath $OutFile -Value ("1" * 64) -NoNewline -WhatIf:$false
+        }
+
+        { & $installer -ReleaseTag "v0.9.0" -ExpectedSha256 ("0" * 64) -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+            Should -Throw "*no coincide con -ExpectedSha256*"
+        Assert-MockCalled Invoke-WebRequest -Times 1 -Exactly
+        Assert-MockCalled Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Uri.AbsoluteUri.EndsWith(".zip") }
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+    }
+
+    It "rejects malformed published checksums and explicit checksums before installing" {
+        Mock Invoke-WebRequest {
+            param($Uri, $OutFile)
+            Set-Content -LiteralPath $OutFile -Value "invalid" -NoNewline -WhatIf:$false
+        }
+        { & $installer -ReleaseTag "v0.9.0" -ExpectedSha256 "invalid" -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+            Should -Throw "*ExpectedSha256*"
+        Assert-MockCalled Invoke-WebRequest -Times 0 -Exactly
+        { & $installer -ReleaseTag "v0.9.0" -SkipDependencies -InstallDirectory $installDirectory -UserConfigPath $userConfig } |
+            Should -Throw "*checksum publicado*"
+        Assert-MockCalled Invoke-WebRequest -Times 1 -Exactly
+        Test-Path -LiteralPath $installDirectory | Should -BeFalse
+    }
+
     It "validates a release tag in WhatIf without installing it" {
         $archive = Join-Path $release "release.zip"
-        $whatIfInstallDirectory = Join-Path $TestDrive "what-if-installed"
-        $whatIfUserConfig = Join-Path $TestDrive ".config\tenchyshell\what-if-config.toml"
+        $whatIfInstallDirectory = Join-Path $TestDrive "what-if-installed-$caseId"
+        $whatIfUserConfig = Join-Path (Split-Path -Parent $userConfig) "what-if-config.toml"
         Compress-Archive -Path (Join-Path $release "*") -DestinationPath $archive
         $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 

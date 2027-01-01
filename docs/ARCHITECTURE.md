@@ -1,7 +1,8 @@
 # Arquitectura
 
 TenchyShell mantiene dependencias unidireccionales y concentra Win32 en una
-capa dedicada. DWM sigue siendo el compositor; Explorer es solo recuperación.
+capa dedicada. DWM sigue siendo el compositor. TenchyShell ofrece recuperación
+explícita de Explorer y la candidata de uso diario mantiene Explorer disponible.
 
 ```text
 TenchyShell.App
@@ -18,6 +19,7 @@ TenchyShell.App
 | `TenchyShell.Win32` | P/Invoke: ventanas, hotkeys, monitores, foco, red y surfaces. | Core, Win32/DWM. |
 | `TenchyShell.Workspaces` | Asociación de HWND, visibilidad y foco. | Core, Win32. |
 | `TenchyShell.UI` | Ensamblado reservado para UI futura. | Plataforma Windows. |
+| `TenchyShell.Tui` | Interfaz de consola, diagnósticos y widgets. | Core, Win32. |
 | `tests/*` | Pruebas unitarias de Core, Win32 y Workspaces. | xUnit. |
 
 ## Datos y fronteras

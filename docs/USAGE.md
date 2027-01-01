@@ -5,8 +5,13 @@ monitor y Explorer disponible. La sesión sin Explorer sigue siendo una meta
 pendiente. `--without-explorer` permite probar la transición en un entorno
 aislado y todavía requiere funcionalidades antes de considerarse completa.
 
-Inicia TenchyShell con un TOML. Para uso diario, copia y edita
-`config/TenchyShell.example.toml`.
+Inicia TenchyShell con un TOML. Para uso diario, revisa el archivo instalado en
+`%USERPROFILE%\.config\tenchyshell\config.toml` o copia y edita
+`config/TenchyShell.example.toml` en una ubicación propia. Sin argumento se usa
+el TOML de usuario si existe y, en su ausencia, los valores incorporados.
+El perfil de ejemplo activa la API local y la TUI. La API incorporada está
+deshabilitada por defecto. Revisa `[api].enabled` y `[tui].enabled` si no deseas
+estas funciones.
 
 ```powershell
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- .\config\TenchyShell.example.toml
@@ -129,16 +134,26 @@ Si la aplicación no necesita privilegios elevados, ciérrala y ábrela de forma
 | `[terminal]` | comandos y argumentos | Terminal y argumentos para aplicaciones de consola. |
 | `[file_manager]` | `command`, `use_terminal` | Gestor de archivos y modo de lanzamiento. |
 | `[OPTIONALS]` | `dock`, `application_search` | Superficies opcionales; ambas activas por defecto. |
-| `[launcher]`, `[applications]` | `enabled`, `command`, `browser` | Launcher y navegador. |
+| `[launcher]`, `[applications]` | `enabled`, `command`, `browser` | El launcher integrado se habilita con `enabled`; `command` configura la paleta externa del dock y `browser` el navegador. |
 | `[status_panel]`, `[system_tray]` | `enabled`, `hotkey`, tamaño | Dock y bandeja propios. |
 | `[window_switcher]` | `enabled`, `hotkey`, tamaño | Selector del workspace actual. |
+| `[input_language]` | etiqueta, título, hotkey | Selector de idiomas habilitados por Windows. |
+| `[wallpaper]` | carpeta, extensiones, monitor | Fondo propio detrás de las ventanas. |
+| `[layout]` y `[[layout.zones]]` | preset, zonas, monitor | Layout de ventanas y overlay. |
+| `[hotkeys]` y subtablas | combinaciones globales | Acciones del shell, workspaces, ventanas y layout. |
+| `[benchmark]` | perfil, intervalo, cuota | Registro de sesión real. |
+| `[logging]` | `console` | Duplica el log persistente en stdout/stderr. |
+| `[tui]`, `[[tui.widgets]]` | habilitación, título, tipo y fuente | Interfaz de consola y widgets aislados. |
+| `[api]` | `enabled` | API local por named pipe, deshabilitada por defecto. |
 
-Los perfiles de ejemplo abren Arke directamente con `use_terminal = false` y
-`command = "%ProgramFiles%/Arke/arke.exe"`. Si Arke está instalado en otra
-ruta, cambia `command`. Las variables de entorno del comando se expanden al
+El perfil normal de ejemplo abre `explorer.exe` directamente con
+`use_terminal = false`. Para usar Arke, configura `command` como
+`"%ProgramFiles%/Arke/arke.exe"` y conserva `use_terminal = false`. Si Arke está
+instalado en otra ruta, cambia `command`. Las variables de entorno del comando se expanden al
 cargar la configuración. Para Yazi, usa `command = "yazi.exe"` y
-`use_terminal = true`. Las configuraciones anteriores sin `use_terminal`
-conservan el lanzamiento mediante la terminal y sus `file_manager_arguments`.
+`use_terminal = true`. Un TOML sin `use_terminal` conserva el lanzamiento
+mediante la terminal y sus `file_manager_arguments`; si además omite `command`,
+se usa `yazi.exe`. Sin TOML se usa Arke directamente.
 
 Windows Terminal (`wt.exe`) es el terminal predeterminado. Para usar WezTerm,
 configura `command = "wezterm-gui.exe"` y ajusta los argumentos del bloque
@@ -174,14 +189,6 @@ como `preset integrado`; no crea ningún archivo en AppData. Muestra capas,
 secuencias, modificadores, acciones y descripciones sin ejecutar `run`, plugins
 o comandos. Ausente, inválido, ilegible y TOML corrupto se informan como estados
 separados.
-| `[input_language]` | etiqueta, título, hotkey | Selector de idiomas habilitados por Windows. |
-| `[wallpaper]` | carpeta, extensiones, monitor | Fondo propio detrás de las ventanas. |
-| `[layout]` y `[[layout.zones]]` | preset, zonas, monitor | Layout de ventanas y overlay. |
-| `[hotkeys]` y subtablas | combinaciones globales | Acciones del shell, workspaces, ventanas y layout. |
-| `[benchmark]` | perfil, intervalo, cuota | Registro de sesión real. La limpieza de archivos antiguos es manual. |
-| `[logging]` | `console` | Duplica el log persistente en stdout/stderr. |
-| `[tui]`, `[[tui.widgets]]` | habilitación, título, tipo y fuente | Interfaz de consola y widgets aislados. |
-
 Los hotkeys son globales y pueden fallar si Windows u otra aplicación los
 reserva; TenchyShell lo registra sin terminar la sesión.
 

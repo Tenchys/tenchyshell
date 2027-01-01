@@ -1,6 +1,9 @@
-# Checklist manual — TenchyShell MVP 0.7
+# Pruebas manuales de TenchyShell
 
-Ejecutar estas pruebas en Windows 11 Pro. Antes de comenzar, confirmar que `wt.exe`, Arke y el navegador indicado en TOML están disponibles. Si se usa Yazi, configurar `use_terminal = true` y comprobar `yazi.exe`.
+Ejecuta las comprobaciones normales en Windows 11 Pro y LTSC. La candidata 0.9.0
+de uso diario se limita a LTSC con un monitor y Explorer disponible. Antes de
+comenzar, confirma que los comandos del TOML están disponibles. Si se usa Yazi,
+configura `use_terminal = true` y comprueba `yazi.exe`.
 
 ## Preparación
 
@@ -11,7 +14,10 @@ dotnet test TenchyShell.slnx
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- config/TenchyShell.example.toml
 ```
 
-El perfil normal usa `Ctrl+Alt+Enter`, `Ctrl+Alt+E`, `Ctrl+Alt+Space`, `Ctrl+Alt+B` y `Ctrl+Alt+Q` para no competir con atajos reservados de Windows.
+El perfil de ejemplo usa `Ctrl+Alt+Enter`, `Ctrl+Alt+E`, `Ctrl+Alt+Space`,
+`Ctrl+Alt+B` y `Ctrl+Alt+Q` para reducir conflictos con Windows. En ese perfil,
+la acción de archivos abre `explorer.exe`; para comprobar Arke, configura su ruta
+con `use_terminal = false` antes de seguir la prueba correspondiente.
 
 ## Diagnóstico y release — Hito 0.5
 
@@ -21,7 +27,7 @@ Antes de iniciar una sesión de prueba, ejecutar:
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --check config/TenchyShell.example.toml
 ```
 
-El comando no registra hotkeys, no inicia ventanas y no detiene Explorer. Debe mostrar `[OK]` para Windows Terminal, PowerShell, Arke y el navegador configurado. Si una dependencia no está instalada, corregirla o confirmar que la advertencia es esperada.
+El comando no registra hotkeys, no inicia ventanas y no detiene Explorer. Debe mostrar `[OK]` para Windows Terminal, PowerShell, `explorer.exe` y el navegador configurado en el ejemplo. Si una dependencia no está instalada, corregirla o confirmar que la advertencia es esperada. `--check` escribe logs y puede migrar datos heredados.
 
 Para generar artefactos reproducibles:
 
@@ -30,17 +36,55 @@ Para generar artefactos reproducibles:
 .\scripts\publish.ps1 -Configuration Release
 ```
 
-Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publish/TenchyShell/Release/win-x64/TenchyShell.dll` y ambos archivos TOML de ejemplo. Probar cada publicación con `--check` antes de iniciar el perfil normal.
+Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.exe`, `publish/TenchyShell/Release/win-x64/TenchyShell.exe` y ambos archivos TOML de ejemplo. Probar cada publicación con `--check` antes de iniciar el perfil normal.
 
 ## Hito 0.7.7 — Release instalable
 
 - [ ] Con el árbol limpio, ejecutar `dotnet test TenchyShell.slnx`, `./scripts/test-installer.ps1` y `./scripts/publish.ps1 -Configuration Release`.
-- [ ] Crear el tag temporal `v0.7.7-test.1` y confirmar en GitHub Actions build Release, pruebas .NET, Pester, ZIP, checksum y GitHub Release.
+- [ ] Para una versión aprobada, crear el tag válido `vX.Y.Z` en el commit correspondiente. El push del tag construye y valida los artefactos sin publicar. Ejecutar `Release` mediante `workflow_dispatch` sobre ese tag e indicar el SHA completo aprobado en `approved_sha` para publicar tras las comprobaciones y la aprobación obligatoria del entorno.
+- [ ] Proteger los tags de versión contra cambios y eliminaciones mediante reglas de GitHub. El workflow comprueba el SHA remoto antes de crear el borrador y después de adjuntar los archivos. La protección externa limita la carrera entre la última consulta y la publicación.
 - [ ] Descargar ZIP, `.sha256` y `Install-TenchyShell.ps1`; comprobar el checksum e instalar en una carpeta de prueba con el bootstrapper.
 - [ ] Ejecutar `TenchyShell.exe --check` desde la instalación. Confirmar que Windows Terminal se detecta o se instala mediante WinGet y que el instalador detecta Arke en su ruta habitual o advierte si falta.
 - [ ] Cambiar el navegador en `%USERPROFILE%\.config\tenchyshell\config.toml`, reinstalar y confirmar que el TOML y scripts existentes se conservan.
 - [ ] En un usuario secundario o VM, ejecutar el perfil publicado con `--without-explorer`, recuperar Explorer con `Ctrl+Alt+Shift+E` y confirmar que Winlogon no cambia.
-- [ ] Conservar URL de CI, checksum, salida de `--check` y resultados de la sesión aislada antes de eliminar el release y tag temporales.
+- [ ] Conservar URL de CI, checksum, salida de `--check` y resultados de la sesión aislada.
+
+## Publicación automática de GitHub Actions
+
+Estas comprobaciones requieren un repositorio de prueba con las mismas reglas
+de protección. No crear tags ni releases de prueba en el repositorio de
+producción.
+
+- [ ] Configurar el entorno `release` con revisores obligatorios, deshabilitar
+  la omisión de las reglas por administradores y permitir
+  `master` y, para la ruta manual, tags de versión. Comprobar que las reglas y
+  permisos del repositorio permiten la consulta del entorno y la creación
+  de tags y releases.
+- [ ] Fusionar un PR de `testing` a `master` con cambio válido de
+  `ProductInfo.Version`. Confirmar que el SHA del evento coincide con
+  `merge_commit_sha` y que solo se publica tras las pruebas, las atestaciones
+  y la aprobación real del entorno.
+- [ ] Probar una fusión sin cambio de versión, un push directo y un PR desde
+  otra rama o repositorio. Confirmar que no publican. Comprobar también squash
+  y rebase cuando estén habilitados.
+- [ ] Comprobar que las atestaciones del ZIP y del instalador identifican
+  `refs/heads/master` y el SHA exacto del evento. Confirmar que el tag apunta
+  al mismo SHA y que los assets y el checksum coinciden.
+- [ ] Sin revisores obligatorios, comprobar que el job rechaza la publicación
+  antes de crear el tag. Verificar que un tag existente con otro SHA o un
+  release existente detiene la operación sin sobrescribirlos.
+- [ ] Comprobar que el historial del run contiene una aprobación de usuario
+  para el ID del entorno `release`. Un reintento del job debe detenerse sin
+  publicar aunque el run anterior tenga una aprobación.
+- [ ] Simular una interrupción tras crear el tag. Revisar tags, releases y
+  borradores. Si el SHA coincide y no hay release ni borrador, iniciar un run
+  nuevo sobre el tag con `approved_sha` y aprobarlo. Un borrador parcial bloquea
+  la publicación automática y requiere revisión manual de sus assets y procedencia.
+- [ ] Verificar en un repositorio de prueba que un cambio de tag durante la carga
+  deja el borrador sin publicar y que no se reemplazan releases ni assets.
+- [ ] Para la ruta manual, verificar `workflow_dispatch` sobre el tag con
+  `approved_sha` correcto e incorrecto. Confirmar que las atestaciones usan
+  `refs/tags/<tag>` y que un push de tag por sí solo no publica.
 
 ## Consolidación y rendimiento — Hitos 0.7.6 y 0.8.7
 
@@ -71,8 +115,8 @@ Verificar que existan `publish/TenchyShell/Debug/win-x64/TenchyShell.dll`, `publ
 - [ ] Confirmar que existe un log en `%LOCALAPPDATA%\TenchyShell\logs\tenchyshell.log`.
 - [ ] `Ctrl+Alt+Space`: el launcher aparece, recibe foco, busca una aplicación Win32 y una MSIX; `Enter` las abre y `Escape` cancela.
 - [ ] `Ctrl+Alt+Enter`: abre Windows Terminal.
-- [ ] `Ctrl+Alt+E`: abre Arke directamente. Con Yazi configurado mediante `use_terminal = true`, abre Yazi en una única ventana de Windows Terminal.
-- [ ] En el perfil sin Explorer, `Win+F` abre Arke directamente.
+- [ ] `Ctrl+Alt+E`: abre el gestor configurado. Con Arke y `use_terminal = false`, lo abre directamente. Con Yazi y `use_terminal = true`, abre Yazi en una única ventana de Windows Terminal.
+- [ ] En el perfil sin Explorer, `Win+F` abre el gestor configurado, Arke directamente si `use_terminal = false` y su ruta es válida.
 - [ ] `Ctrl+Alt+B`: abre el navegador configurado.
 - [ ] `Ctrl+Alt+Q`: cierra Bloc de notas y permite su diálogo normal de guardado cuando corresponde.
 - [ ] `Ctrl+Alt+1` y `Ctrl+Alt+2`: alternan entre dos workspaces sin terminar las aplicaciones.
@@ -109,6 +153,9 @@ Realiza la prueba con Explorer disponible, TenchyShell con permisos normales y d
 ## Perfil sin Explorer
 
 Solo en una VM o usuario secundario:
+
+Usa explícitamente `config/TenchyShell.without-explorer.example.toml` o una
+copia revisada de ese perfil con un gestor de archivos independiente de Explorer.
 
 ```powershell
 dotnet run --project src/TenchyShell.App/TenchyShell.App.csproj -- --without-explorer config/TenchyShell.without-explorer.example.toml

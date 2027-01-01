@@ -33,11 +33,17 @@ if (@($SourceDirectory, $ArchivePath, $ReleaseTag | Where-Object { -not [string]
 
 try {
     if (-not [string]::IsNullOrWhiteSpace($ReleaseTag)) {
-        if ($Repository -notmatch '^[^/\s]+/[^/\s]+$') {
+        # Solo se interpolan segmentos de GitHub. Rechazar separadores, escapes,
+        # consultas y fragmentos impide cambiar el destino de la descarga.
+        if ($Repository -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}\z' -or
+            ($Repository.Split('/')[1] -in @('.', '..'))) {
             throw "-Repository debe tener el formato propietario/repositorio."
         }
-        if ($ReleaseTag -match '[\\/:*?"<>|\s]') {
-            throw "-ReleaseTag contiene caracteres no válidos."
+        if ($ReleaseTag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z') {
+            throw "-ReleaseTag debe tener el formato vX.Y.Z o vX.Y.Z.W."
+        }
+        if ($PSBoundParameters.ContainsKey('ExpectedSha256') -and $ExpectedSha256 -notmatch '\A[A-Fa-f0-9]{64}\z') {
+            throw "-ExpectedSha256 debe contener un SHA-256 de 64 caracteres."
         }
 
         $temporaryDirectory = Join-Path ([IO.Path]::GetTempPath()) ("TenchyShell.Install." + [Guid]::NewGuid().ToString("N"))
@@ -50,9 +56,17 @@ try {
         $checksumPath = "$ArchivePath.sha256"
 
         Write-Host "Descargando release $ReleaseTag desde GitHub..."
-        Invoke-WebRequest -Uri "$releaseBaseUri/$assetBaseName.zip" -OutFile $ArchivePath
-        Invoke-WebRequest -Uri "$releaseBaseUri/$assetBaseName.zip.sha256" -OutFile $checksumPath
-        $ExpectedSha256 = (Get-Content -LiteralPath $checksumPath -Raw).Trim()
+        Invoke-WebRequest -Uri ([uri]"$releaseBaseUri/$assetBaseName.zip.sha256") -OutFile $checksumPath
+        $publishedSha256 = (Get-Content -LiteralPath $checksumPath -Raw).Trim()
+        if ($publishedSha256 -notmatch '\A[A-Fa-f0-9]{64}\z') {
+            throw "El checksum publicado debe contener un SHA-256 de 64 caracteres."
+        }
+        if ($PSBoundParameters.ContainsKey('ExpectedSha256') -and
+            -not [string]::Equals($ExpectedSha256, $publishedSha256, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "El checksum publicado no coincide con -ExpectedSha256; la instalación fue cancelada."
+        }
+        if (-not $PSBoundParameters.ContainsKey('ExpectedSha256')) { $ExpectedSha256 = $publishedSha256 }
+        Invoke-WebRequest -Uri ([uri]"$releaseBaseUri/$assetBaseName.zip") -OutFile $ArchivePath
     }
 
     if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
