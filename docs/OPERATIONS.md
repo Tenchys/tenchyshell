@@ -10,12 +10,12 @@ run nuevo del workflow **Release** sobre `master` con `release_mode=recovery`,
 del push fallido. Por ejemplo, tras sustituir los valores:
 
 ```powershell
-gh workflow run release.yml --ref master -f release_mode=recovery -f approved_sha=SHA_COMPLETO -f failed_run_id=ID_DEL_RUN
+gh workflow run release.yml --ref master -f release_mode=recovery -f approved_sha=SHA_COMPLETO -f failed_run_id=53093124100
 ```
 
 La recuperación está limitada a 0.9.0. Se comprueban el repositorio y workflow
-del run fallido, los PR de promoción, la ascendencia y que las diferencias sean
-solo de infraestructura de release. Si existen el tag o el release, se aborta.
+del run fallido, los PR de promoción, la ascendencia y que las diferencias estén
+en la lista de archivos autorizados. Si existen el tag o el release, se aborta.
 El job `publish` requiere la aprobación del entorno `release` en el primer intento
 del run. Tras la aprobación se comprueban de nuevo `master` y la ausencia de
 recursos antes de crear el tag. Se conservan las verificaciones de procedencia,
@@ -23,6 +23,13 @@ hashes y assets. Si el estado remoto cambia o queda un borrador tras un fallo,
 inspecciónalo antes de iniciar otra operación. El flujo no sobrescribe tags ni
 releases existentes. La publicación manual desde un tag sigue usando
 `release_mode=tag` y el SHA de ese tag, sin `failed_run_id`.
+
+Los PR hacia `testing` y `master` ejecutan la compilación y las pruebas Release
+en Windows, incluidos los scripts Pester. Los jobs de publicación no se ejecutan
+en PR. La recuperación de 0.9.0 admite también cambios en las pruebas específicas
+de bandeja y API local, el recorder de benchmark live y su prueba de concurrencia.
+También se admite el ejecutor de scripts de bandeja.
+La lista de archivos permitidos permanece cerrada en `resolve-release.ps1`.
 
 ## Sesión normal y recuperación
 

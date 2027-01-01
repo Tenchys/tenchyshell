@@ -50,11 +50,13 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
         // The service also owns its refresh lifetime, but keeping a runner-local
         // deadline lets its outcome distinguish a configured timeout from an
         // external cancellation (close, disposal, or superseding refresh).
-        using var executionTimeout = new CancellationTokenSource(item.TimeoutMilliseconds);
-        using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            executionTimeout.Token);
-        var executionToken = executionCancellation.Token;
+        using var cancellation = new CancellationGate();
+        using var executionTimeout = new CancellationTokenSource();
+        using var callerRegistration = cancellationToken.Register(() => cancellation.Cancel(CancellationOrigin.Caller));
+        using var timeoutRegistration = executionTimeout.Token.Register(() => cancellation.Cancel(CancellationOrigin.Timeout));
+        if (item.TimeoutMilliseconds == 0) executionTimeout.Cancel();
+        else executionTimeout.CancelAfter(item.TimeoutMilliseconds);
+        var executionToken = cancellation.Token;
         var stopwatch = Stopwatch.StartNew();
         ContainedProcess? contained = null;
 
@@ -119,15 +121,16 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
                 TryTerminate(contained);
                 await AwaitExitQuietly(contained.Process).ConfigureAwait(false);
             }
+            var timedOut = cancellation.Origin == CancellationOrigin.Timeout;
             benchmarkRecorder?.RecordPeriodicExecutionMetrics(PeriodicExecutionMetrics.Completed(
                 "system_tray",
                 succeeded: false,
-                cancelled: !executionTimeout.IsCancellationRequested,
-                timedOut: executionTimeout.IsCancellationRequested,
+                cancelled: !timedOut,
+                timedOut: timedOut,
                 durationMilliseconds: stopwatch.ElapsedMilliseconds));
             return SystemTrayScriptOutputResult.Failure(
                 "El script fue cancelado o superó el timeout.",
-                executionTimeout.IsCancellationRequested
+                timedOut
                     ? SystemTrayScriptExecutionOutcome.TimedOut
                     : SystemTrayScriptExecutionOutcome.Cancelled);
         }
@@ -228,6 +231,24 @@ public sealed class SystemTrayScriptRunner : ISystemTrayScriptRunner
             // The process was not started.
         }
         catch (TimeoutException) { }
+    }
+
+    internal enum CancellationOrigin { None, Caller, Timeout }
+
+    internal sealed class CancellationGate : IDisposable
+    {
+        private readonly CancellationTokenSource source = new();
+        private int origin;
+        public CancellationToken Token => source.Token;
+        public CancellationOrigin Origin => (CancellationOrigin)Volatile.Read(ref origin);
+
+        public void Cancel(CancellationOrigin reason)
+        {
+            if (Interlocked.CompareExchange(ref origin, (int)reason, (int)CancellationOrigin.None) == (int)CancellationOrigin.None)
+                source.Cancel();
+        }
+
+        public void Dispose() => source.Dispose();
     }
 
     private sealed record LimitedOutput(string Value, bool Truncated)

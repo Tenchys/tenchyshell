@@ -20,6 +20,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
     private readonly string directory;
     private readonly bool suppressed;
     private readonly object syncRoot = new();
+    private readonly List<(bool Error, string Message)> pendingNotices = new();
     private readonly string sessionId;
     private readonly string writerId = Guid.NewGuid().ToString("N");
     private readonly Dictionary<string, DateTimeOffset> lastSampledEventAt = new(StringComparer.Ordinal);
@@ -109,6 +110,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
             SafeLogError($"No se pudo registrar el evento de benchmark limitado '{eventName}'.", exception);
             return false;
         }
+        finally { FlushNotices(); }
     }
 
     /// <summary>
@@ -251,6 +253,7 @@ public sealed class LiveBenchmarkRecorder : IDisposable
 
     public void EndSession(bool clean, string reason)
     {
+        Exception? failure = null;
         lock (syncRoot)
         {
             if (disposed || sessionEnded) return;
@@ -262,15 +265,18 @@ public sealed class LiveBenchmarkRecorder : IDisposable
                 }
                 catch (Exception exception)
                 {
-                    SafeLogError("No se pudo registrar el fin de sesión del benchmark.", exception);
+                    failure = exception;
                 }
             }
             sessionEnded = true;
         }
+        FlushNotices();
+        if (failure is not null) SafeLogError("No se pudo registrar el fin de sesión del benchmark.", failure);
     }
 
     public void Dispose()
     {
+        Exception? failure = null;
         lock (syncRoot)
         {
             if (disposed) return;
@@ -284,12 +290,14 @@ public sealed class LiveBenchmarkRecorder : IDisposable
                 }
                 catch (Exception exception)
                 {
-                    SafeLogError("No se pudo registrar el cierre del benchmark.", exception);
+                    failure = exception;
                 }
                 sessionEnded = true;
             }
             disposed = true;
         }
+        FlushNotices();
+        if (failure is not null) SafeLogError("No se pudo registrar el cierre del benchmark.", failure, allowDisposed: true);
     }
 
     private void CaptureSample()
@@ -323,19 +331,33 @@ public sealed class LiveBenchmarkRecorder : IDisposable
 
     private void Write(object record)
     {
-        lock (syncRoot)
+        try
         {
-            if (disposed || sessionEnded) return;
-            WriteUnsafe(record);
+            lock (syncRoot)
+            {
+                if (disposed || sessionEnded) return;
+                WriteUnsafe(record);
+            }
         }
+        finally { FlushNotices(); }
     }
 
     private bool WriteUnsafe(object record)
     {
         Directory.CreateDirectory(directory);
-        using var directoryLock = AcquireDirectoryLock();
         var path = Path.Combine(directory, $"live-{DateTime.UtcNow:yyyyMMdd}-{writerId}.jsonl");
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(record) + "\n");
+        var lockPath = Path.GetFullPath(Path.Combine(directory, ".live-writer.lock"));
+        var localLock = fileWriteLocks.GetOrAdd(lockPath, static _ => new object());
+        lock (localLock)
+        {
+            return WriteLocked(path, bytes);
+        }
+    }
+
+    private bool WriteLocked(string path, byte[] bytes)
+    {
+        using var directoryLock = AcquireDirectoryLock();
         var total = GetTelemetryFiles().Sum(file => file.Length);
         var limit = configuration.MaxStorageMb * 1024L * 1024L;
         if (bytes.LongLength > limit || total > limit - bytes.LongLength)
@@ -343,15 +365,13 @@ public sealed class LiveBenchmarkRecorder : IDisposable
             if (!quotaReported)
             {
                 quotaReported = true;
-                try { logger.Error("Cuota de telemetría live agotada; se omitirán registros hasta que exista espacio disponible."); }
-                catch { /* La telemetría no debe interrumpir la sesión. */ }
+                pendingNotices.Add((true, "Cuota de telemetría live agotada; se omitirán registros hasta que exista espacio disponible."));
             }
             return false;
         }
         if (quotaReported)
         {
-            try { logger.Info("Hay espacio disponible; se reanudó la escritura de telemetría live."); }
-            catch { /* La telemetría no debe interrumpir la sesión. */ }
+            pendingNotices.Add((false, "Hay espacio disponible; se reanudó la escritura de telemetría live."));
             quotaReported = false;
         }
         var markerPath = path + ".owner";
@@ -401,24 +421,35 @@ public sealed class LiveBenchmarkRecorder : IDisposable
     private FileStream AcquireDirectoryLock()
     {
         var path = Path.GetFullPath(Path.Combine(directory, ".live-writer.lock"));
-        var localLock = fileWriteLocks.GetOrAdd(path, static _ => new object());
         var started = Stopwatch.StartNew();
-        lock (localLock)
+        while (true)
         {
-            while (true)
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (started.Elapsed < TimeSpan.FromMilliseconds(50))
             {
-                try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-                catch (IOException) when (started.Elapsed < TimeSpan.FromMilliseconds(50))
-                {
-                    Thread.Sleep(5);
-                }
+                Thread.Sleep(5);
             }
         }
     }
 
-    private void SafeLogError(string message, Exception exception)
+    private void FlushNotices()
     {
-        if (disposed) return;
+        (bool Error, string Message)[] notices;
+        lock (syncRoot)
+        {
+            notices = pendingNotices.ToArray();
+            pendingNotices.Clear();
+        }
+        foreach (var notice in notices)
+        {
+            try { if (notice.Error) logger.Error(notice.Message); else logger.Info(notice.Message); }
+            catch { /* La telemetría no debe interrumpir la sesión. */ }
+        }
+    }
+
+    private void SafeLogError(string message, Exception exception, bool allowDisposed = false)
+    {
+        if (disposed && !allowDisposed) return;
         try
         {
             logger.Error(message, exception);

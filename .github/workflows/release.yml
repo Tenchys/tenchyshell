@@ -1,6 +1,10 @@
 name: Release
 
 on:
+  pull_request:
+    branches:
+      - testing
+      - master
   workflow_dispatch:
     inputs:
       approved_sha:
@@ -29,7 +33,62 @@ permissions:
   contents: read
 
 jobs:
+  windows-ci:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installDir = Join-Path $env:RUNNER_TEMP 'tenchyshell-dotnet'
+          if (Test-Path -LiteralPath $installDir) { throw 'El directorio del SDK ya existe.' }
+          "DOTNET_INSTALL_DIR=$installDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.405'
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = Join-Path $env:DOTNET_INSTALL_DIR 'dotnet.exe'
+          if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) { throw 'No se encontró el SDK aislado.' }
+          $dotnet = (Resolve-Path -LiteralPath $expected).Path
+          $sdkDirectory = Split-Path -Parent $dotnet
+          $env:PATH = "$sdkDirectory;$env:PATH"
+          $sdkDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $version = & $dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne '10.0.405') { throw 'El SDK seleccionado no es 10.0.405.' }
+      - shell: pwsh
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') restore TenchyShell.slnx'
+      - shell: pwsh
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') build TenchyShell.slnx --configuration Release --no-restore'
+      - shell: pwsh
+        run: |
+          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+          try {
+            $ownerEqualsUser = $null -ne $identity.Owner -and $identity.Owner.Equals($identity.User)
+            $sessionIsZero = [System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0
+            Write-Host "OwnerEqualsUser=$ownerEqualsUser SessionIsZero=$sessionIsZero"
+          } finally { $identity.Dispose() }
+      - shell: pwsh
+        env:
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser
+          Import-Module Pester -RequiredVersion 5.7.1 -Force
+          foreach ($path in @('./tests/Install-TenchyShell.Tests.ps1', './tests/ToolingSafety.Tests.ps1', './tests/Resolve-Release.Tests.ps1')) {
+            $result = Invoke-Pester -Path $path -PassThru
+            if ($result.Result -ne 'Passed' -or $result.PassedCount -lt 1) { throw "Pester falló o no ejecutó pruebas en $path." }
+          }
   resolve:
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -57,7 +116,7 @@ jobs:
 
   build:
     needs: resolve
-    if: needs.resolve.outputs.enabled == 'true'
+    if: github.event_name != 'pull_request' && needs.resolve.outputs.enabled == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -110,6 +169,8 @@ jobs:
       - shell: pwsh
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') build TenchyShell.slnx --configuration Release --no-restore'
       - shell: pwsh
+        env:
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
         run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
       - shell: pwsh
         run: |
@@ -183,7 +244,7 @@ jobs:
           if-no-files-found: error
 
   attest:
-    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery'
+    if: github.event_name != 'pull_request' && (needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery')
     needs: [resolve, build]
     runs-on: windows-latest
     permissions:
@@ -203,7 +264,7 @@ jobs:
           subject-path: ${{ runner.temp }}/release-bundle/Install-TenchyShell.ps1
 
   publish:
-    if: needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery'
+    if: github.event_name != 'pull_request' && (needs.resolve.outputs.mode == 'automatic' || needs.resolve.outputs.mode == 'manual' || needs.resolve.outputs.mode == 'recovery')
     needs: [resolve, build, attest]
     concurrency:
       group: release-${{ needs.resolve.outputs.tag }}
