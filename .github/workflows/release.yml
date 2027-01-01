@@ -77,7 +77,7 @@ jobs:
       - shell: pwsh
         env:
           DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
-        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build -m:1 -- xUnit.ParallelizeTestCollections=false'
       - shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -171,7 +171,7 @@ jobs:
       - shell: pwsh
         env:
           DOTNET_ThreadPool_ForceMinWorkerThreads: '4'
-        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build'
+        run: '& (Join-Path $env:DOTNET_INSTALL_DIR ''dotnet.exe'') test TenchyShell.slnx --configuration Release --no-build -m:1 -- xUnit.ParallelizeTestCollections=false'
       - shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
